@@ -65,6 +65,20 @@ async function start() {
       process.exitCode = 1;
       return;
     }
+    const tick = () => {
+      try {
+        repo.deliverDue(Date.now());
+      } catch {
+        console.error("提醒调度暂时失败，下轮重试。");
+      }
+    };
+    tick();
+    const timer = setInterval(tick, 1000);
+    timer.unref();
+    server.once("close", () => {
+      clearInterval(timer);
+      repo.close();
+    });
     const address = server.address();
     if (address && typeof address === "object")
       console.log("小明智能体已启动：http://127.0.0.1:" + address.port);

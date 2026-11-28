@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import type { ChatMessage } from "../shared/chat.ts";
 import { api, readHistory, RejectedTurn, type Outgoing } from "./chat-client.ts";
+import { TaskPanel, type Item } from "./TaskPanel.tsx";
 import { ChatHistory } from "./ChatHistory.tsx";
 
 function isSendShortcut(event: KeyboardEvent<HTMLTextAreaElement>) {
@@ -18,9 +19,35 @@ export default function App() {
 
   const [ready, setReady] = useState(false);
   const [outgoing, setOutgoing] = useState<Outgoing | null>(null);
-  const [tasks, setTasks] = useState<
-    { id: string; title: string; done: boolean; dueDate?: string }[] | null
-  >(null);
+  const [tasks, setTasks] = useState<Item[] | null>(null);
+  const [panel, setPanel] = useState(false);
+  const [notices, setNotices] = useState<
+    { id: number; afterTurn: number; title: string; scheduled: number }[]
+  >([]);
+  useEffect(() => {
+    let active = true,
+      timer: ReturnType<typeof setTimeout>;
+    async function poll() {
+      try {
+        const [items, events] = await Promise.all([
+          api<Item[]>("/api/tasks"),
+          api<typeof notices>("/api/notices"),
+        ]);
+        if (active) {
+          setTasks(items);
+          setNotices((prev) => (JSON.stringify(prev) === JSON.stringify(events) ? prev : events));
+        }
+      } catch {
+        /* Retry on the next poll when the service is back. */
+      }
+      if (active) timer = setTimeout(poll, 2000);
+    }
+    void poll();
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, []);
   const locked = useRef(false);
   const baseTurn = useRef<string | null>(null);
   const prefix = "xiaoming.outgoing.";
@@ -107,39 +134,37 @@ export default function App() {
     }
   }
 
+  const timeline: ChatMessage[] = [];
+  for (let i = 0; i <= messages.length; i++) {
+    if (i % 2 === 0)
+      for (const event of notices.filter((e) => Math.min(e.afterTurn * 2, messages.length) === i))
+        timeline.push({
+          role: "assistant",
+          content:
+            "提醒时间到了 · " +
+            event.title +
+            "\n" +
+            new Date(event.scheduled).toLocaleString("zh-CN"),
+        });
+    if (messages[i]) timeline.push(messages[i]);
+  }
   return (
     <div className="app">
       <header>
         <img src="/logo.png" alt="" />
-        <strong>TokeNow</strong>
-        <span>小明智能体</span>
-        <button
-          className="tasks-toggle"
-          onClick={() => (tasks === null ? void readTasks() : setTasks(null))}
-        >
-          {tasks === null ? "查看清单" : "收起清单"}
+        <div>
+          <strong>小明</strong>
+          <small>你的个人待办助手</small>
+        </div>
+        <button className="tasks-toggle" aria-expanded={panel} onClick={() => setPanel(!panel)}>
+          {panel ? "收起清单" : "查看清单"}
         </button>
       </header>
-      {tasks !== null && (
-        <aside aria-label="实际清单">
-          <strong>任务清单</strong>
-          {tasks.length === 0 ? (
-            <p>清单还是空的。</p>
-          ) : (
-            <ul>
-              {tasks.map((t) => (
-                <li key={t.id}>
-                  {t.done ? "已完成" : "待办"} · {t.title} {t.dueDate}
-                </li>
-              ))}
-            </ul>
-          )}
-        </aside>
-      )}
+      <TaskPanel tasks={tasks} open={panel} />
       <main>
         <ChatHistory
           messages={
-            outgoing ? [...messages, { role: "user", content: outgoing.content }] : messages
+            outgoing ? [...timeline, { role: "user", content: outgoing.content }] : timeline
           }
           pending={pending}
           onSelectPrompt={send}
@@ -165,7 +190,7 @@ export default function App() {
             <textarea
               aria-label="消息"
               ref={input}
-              placeholder="输入消息…"
+              placeholder="有什么要记下的？"
               rows={2}
               value={draft}
               maxLength={16000}

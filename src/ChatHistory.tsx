@@ -13,15 +13,15 @@ export function ChatHistory({ messages, pending, onSelectPrompt }: ChatHistoryPr
   const viewport = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (viewport.current) viewport.current.scrollTop = viewport.current.scrollHeight;
-  }, [messages, pending]);
+  }, [messages.length, pending]);
 
   return (
     <div className="scroll" ref={viewport}>
       {messages.length === 0 ? (
         <section className="welcome">
           <img src="/logo.png" alt="" />
-          <h1>小明智能体</h1>
-          <p>今天有什么待办？</p>
+          <h1>今天有什么待办？</h1>
+          <p>告诉小明要记的事，或给任务设个提醒。</p>
           <div className="examples">
             {examplePrompts.map((prompt) => (
               <button key={prompt} onClick={() => onSelectPrompt(prompt)}>
@@ -35,7 +35,7 @@ export function ChatHistory({ messages, pending, onSelectPrompt }: ChatHistoryPr
         <div className="thread" role="log" aria-label="对话记录" aria-live="polite">
           {messages.map((message, index) => (
             <div key={index} className={`message ${message.role}`}>
-              <small>{message.role === "user" ? "你" : "小明智能体"}</small>
+              <small>{message.role === "user" ? "你" : "小明"}</small>
               <div>{message.content}</div>
             </div>
           ))}

@@ -31,6 +31,7 @@ export function openRepository(directory: string, legacy = join(directory, "task
     transaction(() => {
       db.exec(`CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY NOT NULL, payload TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS turns(seq INTEGER PRIMARY KEY, requestId TEXT UNIQUE NOT NULL, content TEXT NOT NULL, reply TEXT NOT NULL, timeZone TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS notices(id INTEGER PRIMARY KEY, afterTurn INTEGER NOT NULL, title TEXT NOT NULL, scheduled INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS migrations(version INTEGER PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS pending_request(singleton INTEGER PRIMARY KEY CHECK(singleton=1), payload TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS deleted_tasks(id TEXT PRIMARY KEY,title TEXT NOT NULL);
@@ -74,6 +75,7 @@ export function openRepository(directory: string, legacy = join(directory, "task
         const row = db.prepare("SELECT payload FROM tasks WHERE id=?").get(id);
         if (!row) return undefined;
         const task = { ...JSON.parse(String(row.payload)), ...changes } as Task;
+        if (task.done) delete task.remindAt;
         db.prepare("UPDATE tasks SET payload=? WHERE id=?").run(JSON.stringify(task), id);
         return task;
       });
@@ -101,6 +103,23 @@ export function openRepository(directory: string, legacy = join(directory, "task
   return {
     tasks,
     history,
+    notices: () => db.prepare("SELECT * FROM notices ORDER BY id").all(),
+    deliverDue(now: number) {
+      const due = db.prepare(
+        "SELECT id,json_extract(payload,'$.title') title,json_extract(payload,'$.remindAt') scheduled FROM tasks WHERE json_extract(payload,'$.done')=0 AND json_extract(payload,'$.remindAt')<=? ORDER BY scheduled,rowid",
+      );
+      if (!due.get(now)) return;
+      transaction(() => {
+        for (const task of due.all(now)) {
+          db.prepare(
+            "INSERT INTO notices(afterTurn,title,scheduled) SELECT count(*),?,? FROM turns",
+          ).run(task.title, task.scheduled);
+          db.prepare("UPDATE tasks SET payload=json_remove(payload,'$.remindAt') WHERE id=?").run(
+            task.id,
+          );
+        }
+      });
+    },
     getPending(): PendingRequest | undefined {
       const row = db.prepare("SELECT payload FROM pending_request WHERE singleton=1").get();
       return row ? JSON.parse(String(row.payload)) : undefined;

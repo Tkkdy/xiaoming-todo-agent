@@ -9,7 +9,7 @@ export function calendarDay(at: Date, timeZone: string) {
   }).format(at);
 }
 
-function dayCount(raw: string) {
+export function dayCount(raw: string) {
   if (/^\d+$/.test(raw)) return Number(raw);
   const digits = "零一二三四五六七八九";
   const parts = raw.replace("两", "二").split("十");

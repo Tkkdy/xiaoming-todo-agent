@@ -30,17 +30,16 @@ export function createApp({ reply, tasks, session, instance }: AppDependencies) 
   app.use(express.json({ limit: "1mb" }));
 
   if (session) {
+    app.get("/api/notices", (_req, res) => res.json(session.notices()));
     app.get("/api/health", (_req, res) => res.json({ instance }));
     app.get("/api/session", (_req, res) => res.json(session.history()));
     app.post("/api/session/turns", async (req, res) => {
       const parsed = turnSchema.safeParse(req.body);
       if (!parsed.success)
-        return res
-          .status(400)
-          .json({
-            error: "请提供请求编号、有效时区及 1 至 16000 字的消息。",
-            outcome: "not_committed",
-          });
+        return res.status(400).json({
+          error: "请提供请求编号、有效时区及 1 至 16000 字的消息。",
+          outcome: "not_committed",
+        });
       res.json(await session.submit(parsed.data));
     });
   }

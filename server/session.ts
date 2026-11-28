@@ -1,3 +1,4 @@
+import { reminderAction } from "./reminders.ts";
 import { calendarDay } from "./dates.ts";
 import { taskStatus } from "./status.ts";
 import type { TaskEditor } from "./task-store.ts";
@@ -81,7 +82,13 @@ export function createSession(
     let apply: (editor: TaskEditor) => string;
     let retainPending = !!status;
     try {
-      if (status) apply = () => status;
+      const reminder = reminderAction(input.content, at, timeZone, pending);
+      if (reminder) {
+        apply = reminder;
+        retainPending =
+          !pending?.question.includes("几点提醒你") &&
+          !pending?.question.includes("有效且尚未过去的提醒时间");
+      } else if (status) apply = () => status;
       else if (cancel) apply = () => "已取消刚才的请求，清单保持原样。";
       else if (
         pending &&
@@ -155,6 +162,7 @@ export function createSession(
     });
   }
   return {
+    notices: repo.notices,
     history: () => repo.history(),
     submit(input: Input, prior?: ChatMessage[]) {
       const result = tail.then(() => run(input, prior));

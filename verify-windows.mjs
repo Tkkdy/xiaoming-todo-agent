@@ -130,7 +130,7 @@ async function post(input) {
   });
 }
 try {
-  execFileSync("tar.exe", ["-xf", resolve("dist/Xiaoming-Windows-x64.zip"), "-C", root]);
+  execFileSync("tar.exe", ["-xf", resolve("dist/Xiaoming-Final-Windows-x64.zip"), "-C", root]);
   await start();
   assert.deepEqual(await read("/api/tasks"), []);
   const unavailable = await post({ requestId: "missing", content: "查看清单" });
@@ -263,11 +263,141 @@ try {
   assert.deepEqual(await again.json(), turns.at(-1));
   assert.deepEqual(await read("/api/tasks"), final);
   assert.deepEqual(await read("/api/session"), turns);
-  await page.getByRole("button", { name: "查看清单" }).click();
+  await page.getByRole("complementary", { name: "实际清单" }).waitFor();
   assert.match(await page.getByRole("complementary", { name: "实际清单" }).innerText(), /档案盒/);
+  // Exercise the release using browser input and the same SQLite task API that serves the panel.
+  const mutate = async (path, method, body) => {
+    const res = await fetch(base + "/api/tasks" + path, {
+      method,
+      headers: { "content-type": "application/json" },
+      body: body && JSON.stringify(body),
+    });
+    assert.ok(res.ok);
+    return res.status === 204 ? null : res.json();
+  };
+  const day = (delta) => {
+    const d = new Date();
+    d.setDate(d.getDate() + delta);
+    return new Intl.DateTimeFormat("sv-SE", {
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(d);
+  };
+  const names = ["提交离散数学作业", "准备组会 PPT", "领取资料", "预约体检", "买牛奶"];
+  const seeded = [];
+  for (const [i, offset] of [3, 0, -1, 10, 0].entries())
+    seeded.push(await mutate("", "POST", { title: names[i], dueDate: day(offset) }));
+  await mutate("/" + seeded[4].id, "PATCH", { done: true });
+  const panel = page.getByRole("complementary");
+  await panel.getByText(names[0], { exact: true }).waitFor();
+  const beforeFilter = await read("/api/tasks");
+  for (const [name, expected] of [
+    ["未完成", 6],
+    ["今天到期", 1],
+    ["即将到期", 1],
+    ["已逾期", 1],
+    ["已完成", 1],
+    ["全部", 7],
+  ]) {
+    await panel.getByRole("button", { name, exact: true }).click();
+    assert.equal(await panel.locator("li").count(), expected);
+    if (["今天到期", "即将到期", "已逾期", "已完成"].includes(name))
+      assert.equal(
+        await panel.locator("li b").innerText(),
+        { 今天到期: names[1], 即将到期: names[0], 已逾期: names[2], 已完成: names[4] }[name],
+      );
+  }
+  assert.deepEqual(await panel.locator("section").first().locator("li b").allTextContents(), [
+    names[2],
+    names[1],
+    names[4],
+    names[0],
+    names[3],
+  ]);
+  assert.deepEqual(await read("/api/tasks"), beforeFilter);
+  const chat = async (content) => {
+    await page.getByRole("textbox", { name: "消息" }).fill(content);
+    await page.getByRole("button", { name: "发送消息" }).click();
+    await page.waitForFunction(() => !document.querySelector("textarea").readOnly);
+    const turns = await read("/api/session");
+    assert.equal(turns.at(-1).content, content);
+    evidence.push({ user: content, reply: turns.at(-1).reply, tasks: await read("/api/tasks") });
+    return turns.at(-1).reply;
+  };
+  assert.match(await chat("明天上午九点提醒我提交离散数学作业"), /提醒你/);
+  let task = (await read("/api/tasks")).find((t) => t.id === seeded[0].id);
+  assert.equal(task.dueDate, day(3));
+  assert.ok(task.remindAt > Date.now());
+  assert.match(await chat("把提交离散数学作业的提醒改到明天下午三点"), /提醒你/);
+  assert.notEqual((await read("/api/tasks")).find((t) => t.id === task.id).remindAt, task.remindAt);
+  await page.screenshot({ path: "dist/xiaoming-desktop.png" });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByRole("button", { name: "查看清单" }).click();
+  await panel.getByText(names[0], { exact: true }).waitFor();
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await page.screenshot({ path: "dist/xiaoming-mobile-list.png" });
+  await page.getByRole("button", { name: "收起清单" }).click();
+  assert.match(await chat("取消提交离散数学作业的提醒"), /已取消/);
+  assert.equal((await read("/api/tasks")).find((t) => t.id === task.id).remindAt, undefined);
+  await chat("2秒后提醒我检查打印机");
+  await page
+    .getByRole("log")
+    .getByText(/提醒时间到了 · 检查打印机/)
+    .waitFor();
+  assert.equal((await read("/api/notices")).length, 1);
+  await chat("5秒后提醒我准备组会 PPT");
+  await chat("5秒后提醒我领取资料");
+  await mutate("/" + seeded[1].id, "PATCH", { done: true });
+  await mutate("/" + seeded[2].id, "DELETE");
+  await chat("3秒后提醒我交接钥匙");
+  await stop();
+  await delay(5200);
+  await start();
+  await page.reload();
+  await page
+    .getByRole("log")
+    .getByText(/提醒时间到了 · 交接钥匙/)
+    .waitFor();
+  await stop();
+  await start();
+  await page.reload();
+  await page
+    .getByRole("log")
+    .getByText(/提醒时间到了 · 交接钥匙/)
+    .waitFor();
+  assert.deepEqual(
+    (await read("/api/notices")).map((n) => n.title),
+    ["检查打印机", "交接钥匙"],
+  );
+  assert.equal(
+    await page
+      .getByRole("log")
+      .getByText(/提醒时间到了 · 交接钥匙/)
+      .count(),
+    1,
+  );
+  await page.screenshot({ path: "dist/xiaoming-mobile-reminder.png" });
+  assert.match(await chat("帮我记一下，明天下午交离散数学作业，上午提醒我一下。"), /几点提醒/);
+  await page.reload();
+  assert.match(await chat("九点吧。"), /09:00/);
+  const assignment = (await read("/api/tasks")).filter((t) => t.title === "交离散数学作业");
+  assert.equal(assignment.length, 1);
+  assert.equal(assignment[0].dueDate, day(1));
+  assert.ok(assignment[0].remindAt > Date.now());
+  await page.setViewportSize({ width: 1280, height: 850 });
+  await panel.getByText("交离散数学作业", { exact: true }).waitFor();
+  await page.getByRole("textbox", { name: "消息" }).blur();
+  await page.screenshot({ path: "dist/xiaoming-followup.png" });
+  evidence.push({
+    filters: 6,
+    sorted: true,
+    reminders: await read("/api/notices"),
+    tasks: await read("/api/tasks"),
+  });
   mkdirSync("dist", { recursive: true });
   writeFileSync(
-    "dist/windows-smoke-" + (live ? "live" : "offline") + ".json",
+    "dist/final-windows-smoke-" + (live ? "live" : "offline") + ".json",
     JSON.stringify({ mode: live ? "DeepSeek" : "fixture", evidence }, null, 2),
   );
   console.log("通过：无模型、重复启动、刷新、重启接续澄清、丢回执重试、二次重启重放及实际清单。");

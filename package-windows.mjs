@@ -16,7 +16,7 @@ if (process.platform !== "win32" || process.arch !== "x64")
   throw Error("请在 Windows x64 上打包。");
 const stage = mkdtempSync(join(tmpdir(), "xiaoming-dist-"));
 const root = join(stage, "Xiaoming");
-const zip = resolve("dist", "Xiaoming-Windows-x64.zip");
+const zip = resolve("dist", "Xiaoming-Final-Windows-x64.zip");
 try {
   for (const sub of ["public", "dist", "runtime", "licenses"])
     mkdirSync(join(root, sub), { recursive: true });

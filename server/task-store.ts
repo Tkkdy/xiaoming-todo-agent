@@ -9,11 +9,12 @@ const storedTask = z.looseObject({
   id: z.string(),
   title: z.string(),
   done: z.boolean(),
+  remindAt: z.number().optional(),
   dueDate: dateSchema.nullable().optional(),
 });
 const taskList = z.array(storedTask);
 export type Task = z.infer<typeof storedTask>;
-type TaskChanges = Partial<Pick<Task, "title" | "done" | "dueDate">>;
+type TaskChanges = Partial<Pick<Task, "title" | "done" | "dueDate" | "remindAt">>;
 
 export interface TaskEditor {
   list(): Task[];
