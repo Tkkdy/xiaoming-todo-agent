@@ -1,0 +1,101 @@
+import { randomUUID } from "node:crypto";
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { createJsonTaskStore, type Task, type TaskStore } from "./task-store.ts";
+
+export interface Turn {
+  requestId: string;
+  content: string;
+  reply: string;
+  timeZone: string;
+}
+export function openRepository(directory: string, legacy = join(directory, "tasks.json")) {
+  mkdirSync(directory, { recursive: true });
+  const db = new DatabaseSync(join(directory, "xiaoming.sqlite"));
+  function transaction<T>(work: () => T): T {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = work();
+      db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+  try {
+    db.exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL");
+    transaction(() => {
+      db.exec(`CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY NOT NULL, payload TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS turns(seq INTEGER PRIMARY KEY, requestId TEXT UNIQUE NOT NULL, content TEXT NOT NULL, reply TEXT NOT NULL, timeZone TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS migrations(version INTEGER PRIMARY KEY);`);
+      if (!db.prepare("SELECT 1 FROM migrations WHERE version=1").get()) {
+        const insert = db.prepare("INSERT INTO tasks VALUES (?,?)");
+        for (const task of createJsonTaskStore(legacy).list())
+          insert.run(task.id, JSON.stringify(task));
+        db.exec("INSERT INTO migrations VALUES (1)");
+      }
+    });
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+  const tasks: TaskStore = {
+    list: () =>
+      db
+        .prepare("SELECT payload FROM tasks ORDER BY rowid")
+        .all()
+        .map((row) => JSON.parse(String(row.payload)) as Task),
+    create(title, dueDate) {
+      const task = { id: randomUUID(), title, done: false, ...(dueDate ? { dueDate } : {}) };
+      db.prepare("INSERT INTO tasks VALUES (?,?)").run(task.id, JSON.stringify(task));
+      return task;
+    },
+    update(id, changes) {
+      return tasks.transact(() => {
+        const row = db.prepare("SELECT payload FROM tasks WHERE id=?").get(id);
+        if (!row) return undefined;
+        const task = { ...JSON.parse(String(row.payload)), ...changes } as Task;
+        db.prepare("UPDATE tasks SET payload=? WHERE id=?").run(JSON.stringify(task), id);
+        return task;
+      });
+    },
+    remove: (id) => Boolean(db.prepare("DELETE FROM tasks WHERE id=?").run(id).changes),
+    transact(work) {
+      db.exec("SAVEPOINT task_edit");
+      try {
+        const result = work(tasks);
+        db.exec("RELEASE task_edit");
+        return result;
+      } catch (error) {
+        db.exec("ROLLBACK TO task_edit; RELEASE task_edit");
+        throw error;
+      }
+    },
+  };
+  function history(limit = -1): Turn[] {
+    return db
+      .prepare(
+        "SELECT requestId,content,reply,timeZone FROM (SELECT * FROM turns ORDER BY seq DESC LIMIT ?) ORDER BY seq",
+      )
+      .all(limit) as unknown as Turn[];
+  }
+  return {
+    tasks,
+    history,
+    transaction,
+    close: () => db.close(),
+    receipt: (id: string) => {
+      const row = db
+        .prepare("SELECT requestId,content,reply,timeZone FROM turns WHERE requestId=?")
+        .get(id);
+      return row ? ({ ...row } as unknown as Turn) : undefined;
+    },
+    append: (turn: Turn) =>
+      db
+        .prepare("INSERT INTO turns(requestId,content,reply,timeZone) VALUES (?,?,?,?)")
+        .run(turn.requestId, turn.content, turn.reply, turn.timeZone),
+  };
+}
+export type Repository = ReturnType<typeof openRepository>;

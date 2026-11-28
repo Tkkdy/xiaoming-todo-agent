@@ -37,13 +37,38 @@ clarify: action="clarify", question；目标缺失、歧义或意思不明时具
 整轮遇到歧义时所有写操作都会暂缓。用户只回答有歧义的对象时，结合先前请求和当前清单恢复所有待执行操作。若上轮已经执行并回执，简单肯定只确认已有结果，不重复新增。`;
 
 export const decideWithModel: Decide = async (context) => {
+  // Give the model exact, selectable evidence when a short reply resumes an earlier request.
+  const previous = context.messages.at(-2);
+  const pending =
+    previous?.role === "assistant" && previous.content.startsWith("清单暂未改动。")
+      ? context.messages.at(-3)?.content
+      : undefined;
+  const sources: Record<string, string> = {};
+  for (const [label, message] of [
+    ["本轮", context.messages.at(-1)!.content],
+    ["待澄清", pending],
+  ] as const) {
+    if (!message) continue;
+    const clauses = message
+      .split(/[，,。；;、：:！!？?]/u)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    clauses.forEach((clause, index) => {
+      sources[label + String(index + 1)] = clause;
+    });
+  }
   const result = await getModelClient().chat.completions.create(
     {
       model,
       ...(process.env.TODO_LOCAL_MODEL_PORT ? {} : { thinking: { type: "disabled" } }),
       messages: [
-        { role: "system", content: instructions },
-        { role: "user", content: JSON.stringify(context) },
+        {
+          role: "system",
+          content:
+            instructions +
+            "\n输入里的 sources 给出了可引用原文。优先把对应键名写进 source，例如 本轮1 或 待澄清1。澄清回复中，恢复的新增使用待澄清原句，选定删除目标使用本轮回答。不要拼接、改写 source。",
+        },
+        { role: "user", content: JSON.stringify({ ...context, sources }) },
       ],
       response_format: { type: "json_object" },
       temperature: 0,
@@ -61,7 +86,13 @@ export const decideWithModel: Decide = async (context) => {
       }),
     );
   }
-  return JSON.parse(result.choices[0]?.message.content ?? "");
+  const plan = planSchema.parse(JSON.parse(result.choices[0]?.message.content ?? ""));
+  return {
+    steps: plan.steps.map((step) => ({
+      ...step,
+      source: Object.hasOwn(sources, step.source) ? sources[step.source] : step.source,
+    })),
+  };
 };
 
 function renderList(
@@ -92,7 +123,7 @@ function renderList(
     .join("\n\n");
 }
 
-class Clarification extends Error {}
+export class Clarification extends Error {}
 
 const holdCompletion =
   /(?:别|不要|不用|暂缓|暂不|先不|不急着|先勿)(?:把[^，。；,;]{1,18})?(?:给我|给它|给这项)?(?:打[勾钩]|勾|划掉|标(?:记|成|为)|算(?:作|成)|结单|销项)/u;
@@ -143,7 +174,10 @@ function executeTurn(editor: TaskEditor, steps: Action[], context: Context) {
     throw new Clarification("没能将操作和你的原话一一对应，请再说明要处理哪些事项。");
   if (
     steps.length === 1 &&
-    independentRequest.test(text) &&
+    (independentRequest.test(text) ||
+      (independentRequest.test(pendingText) &&
+        text.length <= 16 &&
+        !/只|不用|取消|算了|改口|先别/.test(text))) &&
     steps[0].action !== "keep" &&
     !/改口|改成|加上|补充|改为/.test(text)
   ) {
@@ -269,6 +303,25 @@ function executeTurn(editor: TaskEditor, steps: Action[], context: Context) {
   return receipts.join("\n");
 }
 
+export async function prepareTurn(
+  messages: ChatMessage[],
+  tasks: Task[],
+  decide: Decide,
+  at: Date,
+  timeZone: string,
+) {
+  const today = new Intl.DateTimeFormat("sv-SE", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(at);
+  const weekday = new Intl.DateTimeFormat("zh-CN", { timeZone, weekday: "long" }).format(at);
+  const context = { messages, tasks, today, weekday };
+  const { steps } = planSchema.parse(await decide(context));
+  return (editor: TaskEditor) => executeTurn(editor, steps, context);
+}
+
 export function createReply(
   store: TaskStore,
   decide: Decide = decideWithModel,
@@ -278,23 +331,14 @@ export function createReply(
     messages: ChatMessage[],
     timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone,
   ) => {
-    const at = now();
-    const today = new Intl.DateTimeFormat("sv-SE", {
-      timeZone,
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-    }).format(at);
-    const weekday = new Intl.DateTimeFormat("zh-CN", { timeZone, weekday: "long" }).format(at);
-    const context = { messages, tasks: store.list(), today, weekday };
-    let steps: Action[];
+    let apply;
     try {
-      steps = planSchema.parse(await decide(context)).steps;
+      apply = await prepareTurn(messages, store.list(), decide, now(), timeZone);
     } catch {
       return "这次没能解析请求，清单没有改动。请稍后重试。";
     }
     try {
-      return store.transact((editor) => executeTurn(editor, steps, context));
+      return store.transact(apply);
     } catch (error) {
       return error instanceof Clarification
         ? "清单暂未改动。" + error.message

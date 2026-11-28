@@ -21,25 +21,31 @@ Invoke-RestMethod -Method Delete -Uri "$base/api/tasks/$($task.id)"
 
 ```powershell
 $body = @{
-    messages = @(@{ role = "user"; content = "看看全部" })
+    requestId = [guid]::NewGuid().ToString()
+    content = "看看全部"
     timeZone = "Asia/Shanghai"
 } | ConvertTo-Json -Depth 4
-Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:3000/api/chat" -ContentType "application/json; charset=utf-8" -Body $body
+Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:3000/api/session/turns" -ContentType "application/json; charset=utf-8" -Body $body
 ```
 
-响应的 `reply` 应描述当前清单。测试多轮指代时，把前面的用户消息和小明的实际回复按顺序放入 `messages`，最后追加本轮用户消息。浏览器会自动传入本地时区，供“今天到期”等查询使用。
+响应的 `reply` 描述实际结果。每条新消息生成一个请求编号，重试同一条消息时原样重发同一个 `$body`。服务端会返回已保存的回执。同一编号配不同正文会返回 409。通过 `GET /api/session` 读取会话，通过 `GET /api/tasks` 核对任务。界面从服务恢复完整记录，模型使用最近 24 轮和当前清单。旧接口 `POST /api/chat` 仍接受 `messages`，需要幂等重试的旧客户端须发送相同的 `Idempotency-Key` 请求头。
+
+## 从解压包验证 Windows 流程
+
+在 Windows x64 构建发行包后，有 Edge 和 Playwright 的开发机可运行 `node verify-windows.mjs`。可通过 `XIAOMING_PLAYWRIGHT` 指定已安装的 Playwright 模块路径。默认使用本机预设模型，测试会解压到临时目录，调用真正的启动入口，在浏览器中刷新、停止并重开服务，模拟提交成功后回执丢失，再核对会话和清单。设置 `TODO_ACCEPTANCE_MODEL=live` 并提供 DeepSeek 环境变量可用付费真实模型复跑，结果写在 `dist/windows-smoke-*.json`。
 
 ## 代码入口
 
-| 文件                                         | 职责                                                   |
-| -------------------------------------------- | ------------------------------------------------------ |
-| [src/App.tsx](src/App.tsx)                   | 展示聊天记录，提交本轮对话                             |
-| [server/index.ts](server/index.ts)           | 将聊天与任务 API 接到同一份存储，启动服务              |
-| [server/app.ts](server/app.ts)               | 校验聊天请求，挂载聊天与任务接口                       |
-| [server/agent.ts](server/agent.ts)           | 解析中文请求中的操作，处理指代和澄清，根据执行结果回复 |
-| [server/model.ts](server/model.ts)           | 选择 DeepSeek 或本机模型客户端                         |
-| [server/tasks.ts](server/tasks.ts)           | 处理任务 API 请求和响应                                |
-| [server/task-store.ts](server/task-store.ts) | 将本轮改动一起保存到本地 JSON 清单                     |
+| 文件                                   | 职责                                                   |
+| -------------------------------------- | ------------------------------------------------------ |
+| [src/App.tsx](src/App.tsx)             | 展示聊天记录，提交本轮对话                             |
+| [server/index.ts](server/index.ts)     | 将聊天与任务 API 接到同一份存储，启动服务              |
+| [server/app.ts](server/app.ts)         | 校验聊天请求，挂载聊天与任务接口                       |
+| [server/agent.ts](server/agent.ts)     | 解析中文请求中的操作，处理指代和澄清，根据执行结果回复 |
+| [server/model.ts](server/model.ts)     | 选择 DeepSeek 或本机模型客户端                         |
+| [server/tasks.ts](server/tasks.ts)     | 处理任务 API 请求和响应                                |
+| [server/sqlite.ts](server/sqlite.ts)   | 保存任务、会话和回执，导入旧 JSON                      |
+| [server/session.ts](server/session.ts) | 恢复上下文，按请求编号去重，原子提交任务和回复         |
 
 ## 开发检查
 

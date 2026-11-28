@@ -1,15 +1,32 @@
 import type { ChatMessage } from "../shared/chat.ts";
-
-export async function requestReply(messages: ChatMessage[]): Promise<string> {
-  const response = await fetch("/api/chat", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ messages, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone }),
-  });
-  const body: unknown = await response.json();
-  if (typeof body === "object" && body !== null) {
-    if (response.ok && "reply" in body && typeof body.reply === "string") return body.reply;
-    if ("error" in body && typeof body.error === "string") throw new Error(body.error);
-  }
-  throw new Error("服务暂时不可用。");
+export interface Outgoing {
+  requestId: string;
+  content: string;
+  timeZone: string;
+}
+interface Turn extends Outgoing {
+  reply: string;
+}
+export async function api<T>(path: string, body?: unknown): Promise<T> {
+  const response = await fetch(
+    path,
+    body === undefined
+      ? { cache: "no-store" }
+      : {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        },
+  );
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error || "服务暂时不可用。");
+  return data as T;
+}
+export async function readHistory() {
+  const turns = await api<Turn[]>("/api/session");
+  const messages: ChatMessage[] = turns.flatMap((t) => [
+    { role: "user", content: t.content },
+    { role: "assistant", content: t.reply },
+  ]);
+  return { turns, messages };
 }

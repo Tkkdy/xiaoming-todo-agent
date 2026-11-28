@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "package:windows": "node package-windows.mjs",
     "dev": "node --watch --env-file-if-exists=.env server/index.ts",
     "build": "esbuild src/main.tsx --bundle --minify --outfile=dist/chat.js",
     "start": "node --env-file-if-exists=.env server/index.ts",

@@ -38,6 +38,23 @@ header {
   background: white;
   border-bottom: 1px solid #e3e6ed;
 }
+.tasks-toggle {
+  margin-left: auto;
+  border: 1px solid #cdd5e4;
+  background: white;
+  padding: 6px 12px;
+  border-radius: 8px;
+}
+aside {
+  padding: 12px max(18px, calc((100% - 750px)/2));
+  background: white;
+  border-bottom: 1px solid #cdd5e4;
+  max-height: 30vh;
+  overflow: auto;
+}
+aside ul {
+  padding-left: 1.5em;
+}
 header img {
   width: 32px;
   border-radius: 9px;

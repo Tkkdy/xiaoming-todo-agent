@@ -6,7 +6,9 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
-import { type ChatMessage } from "../shared/chat.ts";
+import { randomUUID } from "node:crypto";
+import { createSession } from "./session.ts";
+import { openRepository } from "./sqlite.ts";
 import { createReply, type Decide, decideWithModel } from "./agent.ts";
 import { createApp } from "./app.ts";
 import { createJsonTaskStore, type Task } from "./task-store.ts";
@@ -17,21 +19,25 @@ const sampleDate = new Date("2026-11-24T04:00:00Z");
 
 async function scenario(t: TestContext, initial: string[] = []) {
   const dir = await mkdtemp(join(tmpdir(), "xiaoming-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const file = join(dir, "data", "tasks.json");
-  const store = createJsonTaskStore(file);
+  const repo = openRepository(join(dir, "data"));
+  t.after(async () => {
+    repo.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const store = repo.tasks;
   for (const title of initial) store.create(title);
   let now = sampleDate;
   let fixture: unknown;
   const decide: Decide = live ? decideWithModel : async () => fixture;
-  const app = createApp({ tasks: store, reply: createReply(store, decide, () => now) });
+  const session = createSession(repo, decide, () => now);
+  const app = createApp({ tasks: store, session, reply: createReply(store, decide, () => now) });
   const server = app.listen(0, "127.0.0.1");
   t.after(async () => {
     if (server.listening) await server[Symbol.asyncDispose]();
   });
   await once(server, "listening");
   const base = "http://127.0.0.1:" + (server.address() as AddressInfo).port;
-  const messages: ChatMessage[] = [];
+
   async function list(): Promise<Task[]> {
     const res = await fetch(base + "/api/tasks");
     assert.equal(res.status, 200);
@@ -44,11 +50,11 @@ async function scenario(t: TestContext, initial: string[] = []) {
         ...step,
       })),
     };
-    messages.push({ role: "user", content: user });
-    const res = await fetch(base + "/api/chat", {
+
+    const res = await fetch(base + "/api/session/turns", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ messages, timeZone }),
+      body: JSON.stringify({ requestId: randomUUID(), content: user, timeZone }),
     });
     const tasks = await list();
     const { reply } = (await res.json()) as { reply: string };
@@ -56,20 +62,22 @@ async function scenario(t: TestContext, initial: string[] = []) {
     assert.equal(res.status, 200);
     assert.equal(typeof reply, "string");
     assert.doesNotMatch(reply, /没能解析|没能保存/);
-    messages.push({ role: "assistant", content: reply });
+
     return { reply, tasks };
   }
   return {
     turn,
-    messages,
+    seedTurn: (content: string, reply: string) =>
+      repo.append({ requestId: randomUUID(), content, reply, timeZone }),
     list,
     dir,
     stop: () => server[Symbol.asyncDispose](),
     setDate: (date: Date) => {
       now = date;
     },
-    refresh: () => {
-      messages.length = 0;
+    refresh: async () => {
+      const res = await fetch(base + "/api/session");
+      assert.equal((await res.json()).length, 6);
     },
   };
 }
@@ -108,7 +116,7 @@ test("官方六轮：每轮读任务 API，刷新对话并从独立服务进程�
   assert.deepEqual(six.tasks, [completed]);
   assert.match(six.reply, /已完成[\s\S]*买牛奶/);
   assert.doesNotMatch(six.reply, /快递/);
-  s.refresh();
+  await s.refresh();
   const refreshed = await s.turn("刷新后再看看全部任务", all);
   assert.deepEqual(refreshed.tasks, [completed]);
   assert.match(refreshed.reply, /已完成[\s\S]*买牛奶/);
@@ -116,7 +124,7 @@ test("官方六轮：每轮读任务 API，刷新对话并从独立服务进程�
   await s.stop();
   const child = spawn(process.execPath, [resolve("server/index.ts")], {
     cwd: s.dir,
-    env: { ...process.env, PORT: "0" },
+    env: { ...process.env, PORT: "0", XIAOMING_DATA_DIR: join(s.dir, "data") },
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
   });
@@ -295,10 +303,7 @@ test("双新增后再确认不重复，旧的待确认对话也能补齐两条",
   const confirm = await s.turn(yes, { action: "keep", ids: first.tasks.map((t) => t.id) });
   assert.deepEqual(confirm.tasks, first.tasks);
   const old = await scenario(t);
-  old.messages.push(
-    { role: "user", content: user },
-    { role: "assistant", content: "要分别记两条待办：冲洗胶卷、订画框，对吗？" },
-  );
+  old.seedTurn(user, "要分别记两条待办：冲洗胶卷、订画框，对吗？");
   const resumed = await old.turn(yes, pair);
   check(resumed.tasks, resumed.reply);
 });
