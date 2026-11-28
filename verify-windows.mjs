@@ -44,7 +44,7 @@ const fixture = createServer(async (req, res) => {
         source: "把发票那条删掉",
       },
     ];
-  if (last === messages[2] && context.messages.at(-3)?.content === messages[1])
+  if (last === messages[2] && context.pending?.content === messages[1])
     steps = [
       { action: "create", title: "订文件夹", source: "订文件夹" },
       {
@@ -132,6 +132,21 @@ try {
   const unavailable = await post({ requestId: "missing", content: "查看清单" });
   assert.equal(unavailable.status, 503);
   assert.deepEqual(await read("/api/session"), []);
+  browser = await chromium.launch({ channel: "msedge", headless: true });
+  const unconfigured = await browser.newPage();
+  await unconfigured.goto(base);
+  const field = unconfigured.getByRole("textbox", { name: "消息" });
+  await field.fill("帮我记一下买牛奶");
+  await unconfigured.getByRole("button", { name: "发送消息" }).click();
+  await unconfigured.getByRole("alert").filter({ hasText: "尚未配置模型" }).waitFor();
+  assert.equal(await field.inputValue(), "帮我记一下买牛奶");
+  assert.ok(await field.isEditable());
+  await field.fill("把这句话改成查清单");
+  await field.fill("");
+  assert.deepEqual(await read("/api/tasks"), []);
+  assert.deepEqual(await read("/api/session"), []);
+  evidence.push({ user: "帮我记一下买牛奶", reply: "503，原文可编辑或清空", tasks: [] });
+  await unconfigured.close();
   await stop();
   if (live) {
     assert.ok(process.env.DEEPSEEK_API_KEY, "验收需要已授权的模型密钥");
@@ -153,8 +168,9 @@ try {
   await start();
   const second = cmd("Start.cmd");
   assert.equal((await once(second, "exit", { signal: AbortSignal.timeout(8000) }))[0], 0);
-  browser = await chromium.launch({ channel: "msedge", headless: true });
-  let page = await browser.newPage();
+
+  const context = await browser.newContext();
+  let page = await context.newPage();
   await page.goto(base);
   const send = async (text, count) => {
     await page.getByRole("textbox", { name: "消息" }).fill(text);
@@ -167,21 +183,44 @@ try {
     evidence.push({ user: text, reply: turns.at(-1).reply, tasks });
     return tasks;
   };
+  if (!live) {
+    const field = page.getByRole("textbox", { name: "消息" });
+    await field.fill("这句话暂时解析不了");
+    await page.getByRole("button", { name: "发送消息" }).click();
+    await page.getByRole("alert").filter({ hasText: "有效结果" }).waitFor();
+    assert.ok(await field.isEditable());
+    assert.equal(await field.inputValue(), "这句话暂时解析不了");
+    assert.deepEqual(await read("/api/tasks"), []);
+    assert.deepEqual(await read("/api/session"), []);
+    evidence.push({ user: "这句话暂时解析不了", reply: "502，下一轮编辑并重新发送", tasks: [] });
+  }
   const first = await send(messages[0], 1);
   assert.equal(first.length, 2);
   assert.ok(first.some((t) => t.title.includes("纸质") && !t.done));
   assert.ok(first.some((t) => t.title.includes("电子") && !t.done));
+  const oldPage = await page.context().newPage();
+  await oldPage.goto(base);
+  await oldPage.waitForFunction(() => document.querySelectorAll(".assistant").length === 1);
   assert.deepEqual(await send(messages[1], 2), first);
+  await oldPage.getByRole("textbox", { name: "消息" }).fill("2");
+  await oldPage.getByRole("button", { name: "发送消息" }).click();
+  await oldPage.getByRole("alert").filter({ hasText: "会话已变化" }).waitFor();
+  assert.equal(await oldPage.getByRole("textbox", { name: "消息" }).inputValue(), "");
+  assert.deepEqual(await read("/api/tasks"), first);
+  assert.equal((await read("/api/session")).length, 2);
+  evidence.push({ user: "过期页面选择 2", reply: "409，已显示最新问题", tasks: first });
+  await oldPage.close();
+  assert.deepEqual(await send("你说的哪两张？", 3), first);
   const before = await read("/api/session");
   assert.match(before.at(-1).reply, /？|\?|哪|确认/);
   await page.reload();
-  await page.waitForFunction(() => document.querySelectorAll(".assistant").length === 2);
+  await page.waitForFunction(() => document.querySelectorAll(".assistant").length === 3);
   await page.close();
   await stop();
   await start();
   page = await browser.newPage();
   await page.goto(base);
-  await page.waitForFunction(() => document.querySelectorAll(".assistant").length === 2);
+  await page.waitForFunction(() => document.querySelectorAll(".assistant").length === 3);
   assert.deepEqual(await read("/api/session"), before);
   let lost;
   await page.route(
@@ -207,14 +246,14 @@ try {
   assert.ok(final.some((t) => t.title.includes("文件夹") && !t.done));
   assert.ok(!final.some((t) => t.title.includes("电子")));
   await retry.click();
-  await page.waitForFunction(() => document.querySelectorAll(".assistant").length === 3);
+  await page.waitForFunction(() => document.querySelectorAll(".assistant").length === 4);
   const turns = await read("/api/session");
-  assert.equal(turns.length, 3);
+  assert.equal(turns.length, 4);
   evidence.push({ user: messages[2], reply: turns.at(-1).reply, tasks: final });
   await stop();
   await start();
   await page.reload();
-  await page.waitForFunction(() => document.querySelectorAll(".assistant").length === 3);
+  await page.waitForFunction(() => document.querySelectorAll(".assistant").length === 4);
   const again = await post(lost);
   assert.deepEqual(await again.json(), turns.at(-1));
   assert.deepEqual(await read("/api/tasks"), final);

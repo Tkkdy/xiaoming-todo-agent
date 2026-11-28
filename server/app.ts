@@ -35,7 +35,12 @@ export function createApp({ reply, tasks, session, instance }: AppDependencies) 
     app.post("/api/session/turns", async (req, res) => {
       const parsed = turnSchema.safeParse(req.body);
       if (!parsed.success)
-        return res.status(400).json({ error: "请提供请求编号、有效时区及 1 至 16000 字的消息。" });
+        return res
+          .status(400)
+          .json({
+            error: "请提供请求编号、有效时区及 1 至 16000 字的消息。",
+            outcome: "not_committed",
+          });
       res.json(await session.submit(parsed.data));
     });
   }
@@ -62,7 +67,10 @@ export function createApp({ reply, tasks, session, instance }: AppDependencies) 
 }
 
 const handleApiError: ErrorRequestHandler = (error, _req, res, _next) => {
-  if (error instanceof TurnError) return res.status(error.status).json({ error: error.message });
+  if (error instanceof TurnError)
+    return res
+      .status(error.status)
+      .json({ error: error.message, outcome: "not_committed", stale: error.stale });
   if (error.type === "entity.parse.failed") {
     return res.status(400).json({ error: "请求需要使用有效的 JSON。" });
   }

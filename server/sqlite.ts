@@ -4,6 +4,8 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { createJsonTaskStore, type Task, type TaskStore } from "./task-store.ts";
 
+import type { PendingRequest } from "./agent.ts";
+
 export interface Turn {
   requestId: string;
   content: string;
@@ -29,12 +31,27 @@ export function openRepository(directory: string, legacy = join(directory, "task
     transaction(() => {
       db.exec(`CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY NOT NULL, payload TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS turns(seq INTEGER PRIMARY KEY, requestId TEXT UNIQUE NOT NULL, content TEXT NOT NULL, reply TEXT NOT NULL, timeZone TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS migrations(version INTEGER PRIMARY KEY);`);
+        CREATE TABLE IF NOT EXISTS migrations(version INTEGER PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS pending_request(singleton INTEGER PRIMARY KEY CHECK(singleton=1), payload TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS deleted_tasks(id TEXT PRIMARY KEY,title TEXT NOT NULL);
+        CREATE TRIGGER IF NOT EXISTS remember_deleted_task AFTER DELETE ON tasks BEGIN
+          INSERT OR REPLACE INTO deleted_tasks(id,title) VALUES(old.id,json_extract(old.payload,'$.title')); END;`);
       if (!db.prepare("SELECT 1 FROM migrations WHERE version=1").get()) {
         const insert = db.prepare("INSERT INTO tasks VALUES (?,?)");
         for (const task of createJsonTaskStore(legacy).list())
           insert.run(task.id, JSON.stringify(task));
         db.exec("INSERT INTO migrations VALUES (1)");
+      }
+      if (!db.prepare("SELECT 1 FROM migrations WHERE version=2").get()) {
+        const insert = db.prepare("INSERT OR IGNORE INTO deleted_tasks VALUES(?,?)");
+        for (const row of db
+          .prepare("SELECT seq,reply FROM turns WHERE reply LIKE '%已删除「%'")
+          .iterate()) {
+          if (String(row.reply).startsWith("清单暂未改动。")) continue;
+          for (const m of String(row.reply).matchAll(/^已删除「([^「」\n]+)」。$/gmu))
+            insert.run("legacy-" + row.seq + "-" + m.index, m[1]);
+        }
+        db.exec("INSERT INTO migrations VALUES(2)");
       }
     });
   } catch (error) {
@@ -84,6 +101,21 @@ export function openRepository(directory: string, legacy = join(directory, "task
   return {
     tasks,
     history,
+    getPending(): PendingRequest | undefined {
+      const row = db.prepare("SELECT payload FROM pending_request WHERE singleton=1").get();
+      return row ? JSON.parse(String(row.payload)) : undefined;
+    },
+    setPending(value?: PendingRequest) {
+      if (value)
+        db.prepare("INSERT OR REPLACE INTO pending_request VALUES(1,?)").run(JSON.stringify(value));
+      else db.exec("DELETE FROM pending_request");
+    },
+    deletedTitles(): string[] {
+      return db
+        .prepare("SELECT DISTINCT title FROM deleted_tasks")
+        .all()
+        .map((r) => String(r.title));
+    },
     transaction,
     close: () => db.close(),
     receipt: (id: string) => {

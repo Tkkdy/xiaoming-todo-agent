@@ -3,9 +3,17 @@ export interface Outgoing {
   requestId: string;
   content: string;
   timeZone: string;
+  baseTurnId?: string | null;
 }
 interface Turn extends Outgoing {
   reply: string;
+}
+export class RejectedTurn extends Error {
+  stale: boolean;
+  constructor(message: string, stale: boolean) {
+    super(message);
+    this.stale = stale;
+  }
 }
 export async function api<T>(path: string, body?: unknown): Promise<T> {
   const response = await fetch(
@@ -19,7 +27,10 @@ export async function api<T>(path: string, body?: unknown): Promise<T> {
         },
   );
   const data = await response.json();
-  if (!response.ok) throw new Error(data.error || "服务暂时不可用。");
+  if (!response.ok) {
+    if (data.outcome === "not_committed") throw new RejectedTurn(data.error, !!data.stale);
+    throw new Error(data.error || "服务暂时不可用。");
+  }
   return data as T;
 }
 export async function readHistory() {

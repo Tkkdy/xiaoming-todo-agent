@@ -1,19 +1,32 @@
+import { calendarDay } from "./dates.ts";
+import { taskStatus } from "./status.ts";
+import type { TaskEditor } from "./task-store.ts";
+import type { PendingRequest } from "./agent.ts";
 import { z } from "zod";
 import { chatRequestSchema, type ChatMessage } from "../shared/chat.ts";
-import { prepareTurn, Clarification, decideWithModel, type Decide } from "./agent.ts";
+import {
+  deletionReference,
+  prepareTurn,
+  Clarification,
+  decideWithModel,
+  type Decide,
+} from "./agent.ts";
 import type { Repository, Turn } from "./sqlite.ts";
 
 export const turnSchema = z.object({
   requestId: z.string().min(1).max(128),
   content: z.string().trim().min(1).max(16000),
   timeZone: chatRequestSchema.shape.timeZone,
+  baseTurnId: z.string().min(1).max(128).nullable().optional(),
 });
 type Input = z.infer<typeof turnSchema>;
 export class TurnError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  stale: boolean;
+  constructor(status: number, message: string, stale = false) {
     super(message);
     this.status = status;
+    this.stale = stale;
   }
 }
 export function createSession(
@@ -33,6 +46,26 @@ export function createSession(
     const saved = existing();
     if (saved) return saved;
     const recent = repo.history(24);
+    const last = recent.at(-1);
+    const stored = repo.getPending();
+    const explicitNew = /^(?:请|帮我)?(?:把.+那条删掉|记一下|分别记|新增|再记|列出|看看全部)/u.test(
+      input.content,
+    );
+    const legacyMatches =
+      prior?.at(-1)?.role === "assistant" && prior.at(-1)?.content === last?.reply;
+    const numeric = /^(?:第)?\d+(?:个|项|条|张)?[。.!！]?$/u.test(input.content);
+    if (
+      (input.baseTurnId !== undefined && input.baseTurnId !== (last?.requestId ?? null)) ||
+      (input.baseTurnId === undefined && !legacyMatches && (numeric || (stored && !explicitNew)))
+    )
+      throw new TurnError(
+        409,
+        "会话已变化或回答没有关联到原问题。请查看最新对话，再选择任务。",
+        true,
+      );
+    const reference = deletionReference(input.content);
+    const selectsPending = reference && stored?.candidates.some((t) => t.title.includes(reference));
+    const pending = explicitNew && !selectsPending ? undefined : stored;
     const messages: ChatMessage[] = prior?.length
       ? [...prior]
       : recent.flatMap((t) => [
@@ -41,9 +74,23 @@ export function createSession(
         ]);
     messages.push({ role: "user", content: input.content });
     const snapshot = repo.tasks.list();
-    let apply;
+    const at = now();
+    const day = calendarDay(at, timeZone);
+    const status = taskStatus(messages, snapshot, repo.deletedTitles());
+    const cancel = !!pending && /^(?:取消这次|取消本次|算了)[。！!]?$/u.test(input.content);
+    let apply: (editor: TaskEditor) => string;
     try {
-      apply = await prepareTurn(messages, snapshot, decide, now(), timeZone);
+      if (status) apply = () => status;
+      else if (cancel) apply = () => "已取消刚才的请求，清单保持原样。";
+      else if (pending && /^(?:你说的)?哪(?:两|几)(?:张|条|个|项)[？?。]?$/u.test(input.content)) {
+        apply = () => {
+          throw new Clarification(pending.question, pending.candidates);
+        };
+      } else if (numeric && (!pending || !pending.candidates.length)) {
+        apply = () => {
+          throw new Clarification("请用完整任务名称确认要处理的对象。");
+        };
+      } else apply = await prepareTurn(messages, snapshot, decide, at, timeZone, pending);
     } catch (e) {
       if (
         !process.env.DEEPSEEK_API_KEY &&
@@ -68,15 +115,23 @@ export function createSession(
         repo.history(1)[0]?.requestId !== recent.at(-1)?.requestId ||
         JSON.stringify(snapshot) !== JSON.stringify(repo.tasks.list())
       )
-        throw new TurnError(409, "清单或会话刚有变化，请重试。");
+        throw new TurnError(409, "清单或会话刚有变化，请重新查看后选择。", true);
       let reply: string;
+      let nextPending: PendingRequest | undefined;
       try {
         reply = repo.tasks.transact(apply);
       } catch (error) {
         if (!(error instanceof Clarification)) throw error;
         reply = "清单暂未改动。" + error.message;
+        nextPending = {
+          content: pending?.content ?? input.content,
+          day: pending?.day ?? day,
+          question: error.message,
+          candidates: error.candidates.length ? error.candidates : (pending?.candidates ?? []),
+        };
       }
-      const turn: Turn = { ...input, timeZone, reply };
+      repo.setPending(status ? pending : nextPending);
+      const turn: Turn = { requestId: input.requestId, content: input.content, timeZone, reply };
       repo.append(turn);
       return turn;
     });

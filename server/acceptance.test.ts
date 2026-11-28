@@ -54,7 +54,12 @@ async function scenario(t: TestContext, initial: string[] = []) {
     const res = await fetch(base + "/api/session/turns", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ requestId: randomUUID(), content: user, timeZone }),
+      body: JSON.stringify({
+        requestId: randomUUID(),
+        content: user,
+        timeZone,
+        baseTurnId: repo.history(1)[0]?.requestId ?? null,
+      }),
     });
     const tasks = await list();
     const { reply } = (await res.json()) as { reply: string };
@@ -71,6 +76,8 @@ async function scenario(t: TestContext, initial: string[] = []) {
       repo.append({ requestId: randomUUID(), content, reply, timeZone }),
     list,
     dir,
+    base,
+    setDue: (id: string, date: string) => store.update(id, { dueDate: date }),
     stop: () => server[Symbol.asyncDispose](),
     setDate: (date: Date) => {
       now = date;
@@ -176,10 +183,10 @@ test("C08：先说计划再确认完成，汇报单独保留", async (t) => {
 test("C02：删除是记录内容，原有照片任务保留", async (t) => {
   const s = await scenario(t, ["整理旧照片"]);
   const initial = await s.list();
-  const r = await s.turn(
-    "帮我记一下，周末删除电脑里没用的照片。",
-    create("周末删除电脑里没用的照片"),
-  );
+  const r = await s.turn("帮我记一下，周末删除电脑里没用的照片。", {
+    ...create("周末删除电脑里没用的照片"),
+    dueDate: "2026-11-28",
+  });
   assert.equal(r.tasks.length, 2);
   assert.deepEqual(r.tasks[0], initial[0]);
   assert.match(r.tasks[1].title, /删除|清理/);
@@ -388,6 +395,185 @@ test("复合请求有歧义时整轮不写，回复澄清后完成两项", async
   assert.match(confirmed.tasks[1].title, /文件夹/);
   assert.match(confirmed.reply, /电子/);
   assert.match(confirmed.reply, /文件夹/);
+});
+
+test("审查原话：四个长日期分别入账，保留每条已有任务", async (t) => {
+  const s = await scenario(t);
+  let prev: Task[] = [];
+  for (const [user, title, day] of [
+    ["大后天提交报告", "提交报告", "2026-11-27"],
+    ["下下周一交离散数学作业", "交离散数学作业", "2026-12-07"],
+    ["明年1月3日提交申请", "提交申请", "2027-01-03"],
+    ["三天后交报告", "交报告", "2026-11-27"],
+  ]) {
+    const r = await s.turn(user, { ...create(title), dueDate: day });
+    assert.deepEqual(r.tasks.slice(0, -1), prev);
+    assert.equal(r.tasks.at(-1)?.dueDate, day);
+    assert.equal(r.tasks.at(-1)?.done, false);
+    assert.ok(r.reply.includes(day));
+    prev = r.tasks;
+  }
+});
+
+test("审查原话：改名和改期一并提交", async (t) => {
+  const s = await scenario(t, ["提交报告"]);
+  const [original] = await s.list();
+  s.setDue(original.id, "2026-11-25");
+  const r = await s.turn(
+    "把报告改名为提交终稿，截止改到三天后",
+    edit(original.id, "报告", { title: "提交终稿", dueDate: "2026-11-27" }),
+  );
+  assert.deepEqual(r.tasks, [{ ...original, title: "提交终稿", dueDate: "2026-11-27" }]);
+  assert.match(r.reply, /2026-11-27/);
+});
+
+test("日期存在冲突或未能解析时，改名也回滚", { skip: live }, async (t) => {
+  const s = await scenario(t, ["提交报告"]);
+  const [original] = await s.list();
+  s.setDue(original.id, "2026-11-25");
+  const before = await s.list();
+  for (const [text, changes] of [
+    ["把报告改名为终稿，截止改到下个月底", { title: "终稿", dueDate: "2026-11-27" }],
+    ["把报告改名为终稿，截止改到三天后", { title: "终稿" }],
+    ["把报告改名为终稿，截止改到三天后", { dueDate: "2026-11-27" }],
+    ["把报告改名为终稿，截止改到三天后", { title: "终稿", dueDate: "2026-11-26" }],
+  ] as const) {
+    const r = await s.turn(text, edit(original.id, "报告", changes));
+    assert.deepEqual(r.tasks, before);
+    assert.match(r.reply, /日期/);
+  }
+});
+
+test("审查原话：连续追问、选择、删除后的状态", async (t) => {
+  const s = await scenario(t, ["审核纸质发票", "审核电子发票"]);
+  const before = await s.list();
+  const saved = await s.turn("记一下订文件夹，另外把发票那条删掉。", [
+    { ...create("订文件夹"), source: "记一下订文件夹" },
+    {
+      ...remove(
+        before.map((t) => t.id),
+        "发票",
+      ),
+      source: "把发票那条删掉",
+    },
+  ]);
+  assert.deepEqual(saved.tasks, before);
+  assert.match(saved.reply, /纸质/);
+  assert.match(saved.reply, /电子/);
+  const again = await s.turn("你说的哪两张？", { action: "clarify", question: "你指哪张？" });
+  assert.deepEqual(again.tasks, before);
+  assert.match(again.reply, /纸质/);
+  assert.match(again.reply, /电子/);
+  const answer = await s.turn("电子那张", [
+    { ...create("订文件夹"), source: "记一下订文件夹" },
+    remove([before[1].id], "电子"),
+  ]);
+  assert.equal(answer.tasks.length, 2);
+  assert.deepEqual(answer.tasks[0], before[0]);
+  assert.match(answer.tasks[1].title, /文件夹/);
+  for (const message of ["电子的那张什么情况", "状态"]) {
+    const r = await s.turn(message, { action: "clarify", question: "要重新创建吗？" });
+    assert.deepEqual(r.tasks, answer.tasks);
+    assert.match(r.reply, /电子.*已删除/);
+    assert.doesNotMatch(r.reply, /[？?]/);
+  }
+});
+
+test("审查原话：午夜后选择时，明天按原请求日期计算", async (t) => {
+  const s = await scenario(t, ["审核纸质发票", "审核电子发票"]);
+  const before = await s.list();
+  s.setDate(new Date("2026-11-24T15:58:00Z"));
+  const add = { ...create("提交报告"), source: "明天提交报告", dueDate: "2026-11-25" };
+  const a = await s.turn("记一下明天提交报告，另外把发票删掉", [
+    add,
+    remove(
+      before.map((t) => t.id),
+      "发票",
+    ),
+  ]);
+  assert.deepEqual(a.tasks, before);
+  assert.match(a.reply, /纸质/);
+  s.setDate(new Date("2026-11-24T16:02:00Z"));
+  const b = await s.turn("电子那张", [add, remove([before[1].id], "电子")]);
+  assert.equal(b.tasks.length, 2);
+  assert.deepEqual(b.tasks[0], before[0]);
+  assert.equal(b.tasks[1].dueDate, "2026-11-25");
+  assert.match(b.tasks[1].title, /报告/);
+});
+
+test("审查原话：禁止勾选后明确删除，以及同轮删除后选择剩余项", async (t) => {
+  const s = await scenario(t, ["买牛奶"]);
+  const [milk] = await s.list();
+  const deletion = await s.turn("牛奶先别勾，直接删掉吧", [
+    { ...remove([milk.id], "牛奶"), source: "直接删掉吧" },
+  ]);
+  assert.deepEqual(deletion.tasks, []);
+  assert.match(deletion.reply, /已删除/);
+  const other = await scenario(t, ["买牛奶", "买巧克力牛奶"]);
+  const [plain, chocolate] = await other.list();
+  const r = await other.turn("先把巧克力牛奶删了，再把剩下的牛奶勾掉", [
+    { ...remove([chocolate.id], "巧克力牛奶"), source: "先把巧克力牛奶删了" },
+    { ...edit(plain.id, "牛奶", { done: true }), source: "再把剩下的牛奶勾掉" },
+  ]);
+  assert.deepEqual(r.tasks, [{ ...plain, done: true }]);
+  assert.match(r.reply, /已完成/);
+});
+
+test("审查原话：过期页面的 2 不能删除另一页的快递", async (t) => {
+  const s = await scenario(t, ["审核纸质发票", "审核电子发票", "取顺丰快递", "取京东快递"]);
+  const before = await s.list();
+  const a = await s.turn(
+    "把发票那条删掉",
+    remove(
+      before.slice(0, 2).map((t) => t.id),
+      "发票",
+    ),
+  );
+  assert.deepEqual(a.tasks, before);
+  assert.match(a.reply, /电子/);
+  const history = async () =>
+    (await (await fetch(s.base + "/api/session")).json()) as { requestId: string }[];
+  const old = (await history()).at(-1)!.requestId;
+  const b = await s.turn(
+    "把快递那条删掉",
+    remove(
+      before.slice(2).map((t) => t.id),
+      "快递",
+    ),
+  );
+  assert.deepEqual(b.tasks, before);
+  assert.match(b.reply, /京东/);
+  for (const binding of [{ baseTurnId: old }, {}]) {
+    const response = await fetch(s.base + "/api/session/turns", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ requestId: randomUUID(), content: "2", timeZone, ...binding }),
+    });
+    assert.equal(response.status, 409);
+    const tasks = await s.list();
+    const error = await response.json();
+    assert.deepEqual(tasks, before);
+    assert.equal((await history()).length, 2);
+    t.diagnostic(JSON.stringify({ user: "2", reply: error.error, http: 409, tasks }));
+  }
+});
+
+test("同一问题的编号必须命中展示的 ID；拒绝模型误选后仍可用全名确认", { skip: live }, async (t) => {
+  const s = await scenario(t, ["审核纸质发票", "审核电子发票"]);
+  const before = await s.list();
+  const a = await s.turn(
+    "把发票那条删掉",
+    remove(
+      before.map((t) => t.id),
+      "发票",
+    ),
+  );
+  assert.deepEqual(a.tasks, before);
+  const wrong = await s.turn("2", remove([before[0].id], ""));
+  assert.deepEqual(wrong.tasks, before);
+  assert.match(wrong.reply, /完整任务名称/);
+  const right = await s.turn("审核电子发票", remove([before[1].id], "审核电子发票"));
+  assert.deepEqual(right.tasks, [before[0]]);
 });
 
 test("写入失败时返回失败回执，实际清单为空", async (t) => {

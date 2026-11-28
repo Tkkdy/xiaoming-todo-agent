@@ -20,7 +20,9 @@ Invoke-RestMethod -Method Delete -Uri "$base/api/tasks/$($task.id)"
 ## 配置模型后验证聊天 API
 
 ```powershell
+$history = @(Invoke-RestMethod "http://127.0.0.1:3000/api/session" | ForEach-Object { $_ })
 $body = @{
+    baseTurnId = if ($history.Count) { $history[-1].requestId } else { $null }
     requestId = [guid]::NewGuid().ToString()
     content = "看看全部"
     timeZone = "Asia/Shanghai"
@@ -28,7 +30,7 @@ $body = @{
 Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:3000/api/session/turns" -ContentType "application/json; charset=utf-8" -Body $body
 ```
 
-响应的 `reply` 描述实际结果。每条新消息生成一个请求编号，重试同一条消息时原样重发同一个 `$body`。服务端会返回已保存的回执。同一编号配不同正文会返回 409。通过 `GET /api/session` 读取会话，通过 `GET /api/tasks` 核对任务。界面从服务恢复完整记录，模型使用最近 24 轮和当前清单。旧接口 `POST /api/chat` 仍接受 `messages`，需要幂等重试的旧客户端须发送相同的 `Idempotency-Key` 请求头。
+`baseTurnId` 是发送页面上最后一轮的请求编号；空会话传 null。旧页面发送时收到 409 和 stale 标志，要重新显示最新问题，让用户重新选择。服务明确返回 `outcome: not_committed` 时可编辑原文重新提交；丢回执时沿用原请求编号。响应的 `reply` 描述实际结果。每条新消息生成一个请求编号，重试同一条消息时原样重发同一个 `$body`。服务端会返回已保存的回执。同一编号配不同正文会返回 409。通过 `GET /api/session` 读取会话，通过 `GET /api/tasks` 核对任务。界面从服务恢复完整记录，模型使用最近 24 轮和当前清单。旧接口 `POST /api/chat` 仍接受 `messages`，需要幂等重试的旧客户端须发送相同的 `Idempotency-Key` 请求头。
 
 ## 从解压包验证 Windows 流程
 

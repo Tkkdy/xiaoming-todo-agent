@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import type { ChatMessage } from "../shared/chat.ts";
-import { api, readHistory, type Outgoing } from "./chat-client.ts";
+import { api, readHistory, RejectedTurn, type Outgoing } from "./chat-client.ts";
 import { ChatHistory } from "./ChatHistory.tsx";
 
 function isSendShortcut(event: KeyboardEvent<HTMLTextAreaElement>) {
@@ -22,16 +22,33 @@ export default function App() {
     { id: string; title: string; done: boolean; dueDate?: string }[] | null
   >(null);
   const locked = useRef(false);
-  const outbox = "xiaoming.pending.v1";
+  const baseTurn = useRef<string | null>(null);
+  const prefix = "xiaoming.outgoing.";
+  const tabKey = "xiaoming.currentRequest";
+  function forget(id: string) {
+    localStorage.removeItem(prefix + id);
+    if (sessionStorage.getItem(tabKey) === id) sessionStorage.removeItem(tabKey);
+  }
 
   async function refresh() {
     const { messages: stored, turns } = await readHistory();
-    const raw = localStorage.getItem(outbox);
-    let pendingTurn: Outgoing | null = raw ? JSON.parse(raw) : null;
-    if (pendingTurn && turns.some((t) => t.requestId === pendingTurn?.requestId)) {
-      localStorage.removeItem(outbox);
-      pendingTurn = null;
+    baseTurn.current = turns.at(-1)?.requestId ?? null;
+    const legacy = localStorage.getItem("xiaoming.pending.v1");
+    if (legacy) {
+      const previous = JSON.parse(legacy) as Outgoing;
+      localStorage.setItem(prefix + previous.requestId, legacy);
+      localStorage.removeItem("xiaoming.pending.v1");
     }
+    const keys = Object.keys(localStorage).filter((key) => key.startsWith(prefix));
+    const saved = new Set(turns.map((t) => t.requestId));
+    for (const key of keys)
+      if (saved.has(key.slice(prefix.length))) forget(key.slice(prefix.length));
+    const own = sessionStorage.getItem(tabKey);
+    const key =
+      own && localStorage.getItem(prefix + own)
+        ? prefix + own
+        : keys.find((k) => localStorage.getItem(k) !== null);
+    const pendingTurn: Outgoing | null = key ? JSON.parse(localStorage.getItem(key)!) : null;
     setMessages(stored);
     setOutgoing(pendingTurn);
     setReady(true);
@@ -51,6 +68,7 @@ export default function App() {
     if (!ready || locked.current || !content || (outgoing && content !== outgoing.content)) return;
     const turn = outgoing ?? {
       requestId: crypto.randomUUID(),
+      baseTurnId: baseTurn.current,
       content,
       timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
     };
@@ -58,13 +76,29 @@ export default function App() {
     setPending(true);
     setError("");
     try {
-      localStorage.setItem(outbox, JSON.stringify(turn));
+      localStorage.setItem(prefix + turn.requestId, JSON.stringify(turn));
+      sessionStorage.setItem(tabKey, turn.requestId);
       setOutgoing(turn);
       setDraft("");
       await api("/api/session/turns", turn);
       await refresh();
       if (tasks !== null) await readTasks();
     } catch (cause) {
+      if (cause instanceof RejectedTurn) {
+        forget(turn.requestId);
+        setOutgoing(null);
+        setDraft(cause.stale ? "" : turn.content);
+        if (cause.stale) {
+          setReady(false);
+          try {
+            await refresh();
+            if (tasks !== null) await readTasks();
+          } catch {
+            setError("无法读取最新会话，请刷新页面。");
+            return;
+          }
+        }
+      }
       setError(cause instanceof Error ? cause.message : "发送失败，请重试。");
     } finally {
       locked.current = false;

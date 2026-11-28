@@ -1,4 +1,4 @@
-import { explicitDates } from "./dates.ts";
+import { calendarDay, explicitDates } from "./dates.ts";
 import { z } from "zod";
 import type { ChatMessage } from "../shared/chat.ts";
 import type { Task, TaskEditor, TaskStore } from "./task-store.ts";
@@ -21,7 +21,19 @@ const actionSchema = z.discriminatedUnion("action", [
 ]);
 const planSchema = z.strictObject({ steps: z.array(actionSchema).min(1) });
 type Action = z.infer<typeof actionSchema>;
-type Context = { messages: ChatMessage[]; tasks: Task[]; today: string; weekday: string };
+export type PendingRequest = {
+  content: string;
+  day: string;
+  question: string;
+  candidates: Pick<Task, "id" | "title">[];
+};
+type Context = {
+  messages: ChatMessage[];
+  tasks: Task[];
+  today: string;
+  weekday: string;
+  pending?: PendingRequest;
+};
 export type Decide = (context: Context) => Promise<unknown>;
 
 const instructions = `你是小明的待办语义解析器。根据完整的最新用户消息、此前对话和当前清单，输出 JSON {"steps":[...]}。
@@ -46,7 +58,7 @@ export const decideWithModel: Decide = async (context) => {
   const sources: Record<string, string> = {};
   for (const [label, message] of [
     ["本轮", context.messages.at(-1)!.content],
-    ["待澄清", pending],
+    ["待澄清", context.pending?.content ?? pending],
   ] as const) {
     if (!message) continue;
     const clauses = message
@@ -57,6 +69,15 @@ export const decideWithModel: Decide = async (context) => {
       sources[label + String(index + 1)] = clause;
     });
   }
+  const dateOptions = Object.fromEntries(
+    Object.entries(sources).flatMap(([label, source]) => {
+      const anchor = label.startsWith("待澄清")
+        ? (context.pending?.day ?? context.today)
+        : context.today;
+      const dates = [...explicitDates(source, anchor)];
+      return dates.length ? [[label, dates]] : [];
+    }),
+  );
   const result = await getModelClient().chat.completions.create(
     {
       model,
@@ -66,9 +87,9 @@ export const decideWithModel: Decide = async (context) => {
           role: "system",
           content:
             instructions +
-            "\n输入里的 sources 给出了可引用原文。优先把对应键名写进 source，例如 本轮1 或 待澄清1。澄清回复中，恢复的新增使用待澄清原句，选定删除目标使用本轮回答。不要拼接、改写 source。",
+            "\n输入里的 sources 给出了可引用原文。优先把对应键名写进 source，例如 本轮1 或 待澄清1。澄清回复中，恢复的新增使用待澄清原句，选定删除目标使用本轮回答。不要拼接、改写 source。pending.day 是原请求相对日期的基准，本轮新指令用 today。连续追问后仍需完整恢复 pending.content。dateOptions 是程序按原句时间基准算出的日期，dueDate 直接使用该句的对应值。改同一任务的标题和截止日，合并为一次 edit，source 可取包含两个字段的整句。明确指示删除时，禁止勾选不妨碍删除。",
         },
-        { role: "user", content: JSON.stringify({ ...context, sources }) },
+        { role: "user", content: JSON.stringify({ ...context, sources, dateOptions }) },
       ],
       response_format: { type: "json_object" },
       temperature: 0,
@@ -123,8 +144,26 @@ function renderList(
     .join("\n\n");
 }
 
-export class Clarification extends Error {}
+export class Clarification extends Error {
+  candidates: Pick<Task, "id" | "title">[];
+  constructor(question: string, candidates: Pick<Task, "id" | "title">[] = []) {
+    super(question);
+    this.candidates = candidates.map(({ id, title }) => ({ id, title }));
+  }
+}
 
+// For a single explicit deletion, the named fragment can be matched against the actual list.
+export function deletionReference(text: string) {
+  return /^(?:请|帮我)?把([^，,。；;！!?？]{1,60}?)(?:那条|这条)(?:任务|待办)?(?:删掉|删除)(?:吧)?[。.!！]?$/u.exec(
+    text,
+  )?.[1];
+}
+function candidateQuestion(tasks: Task[]) {
+  return new Clarification(
+    "你指哪一条？" + tasks.map((t, i) => i + 1 + ".「" + t.title + "」").join("、"),
+    tasks,
+  );
+}
 const holdCompletion =
   /(?:别|不要|不用|暂缓|暂不|先不|不急着|先勿)(?:把[^，。；,;]{1,18})?(?:给我|给它|给这项)?(?:打[勾钩]|勾|划掉|标(?:记|成|为)|算(?:作|成)|结单|销项)/u;
 const independentRequest =
@@ -141,21 +180,11 @@ function resolveTask(
     for (const task of current) if (task.title.includes(action.reference)) ids.add(task.id);
   }
   if (ids.size > 1) {
-    const options = current
-      .filter((t) => ids.has(t.id))
-      .map((t, i) => i + 1 + ".「" + t.title + "」");
-    throw new Clarification("你指哪一条？" + options.join("、"));
+    throw candidateQuestion(current.filter((t) => ids.has(t.id)));
   }
   const target = current.find((t) => t.id === action.ids[0]);
   const original = snapshot.find((t) => t.id === action.ids[0]);
-  if (
-    !target ||
-    !original ||
-    target.title !== original.title ||
-    target.done !== original.done ||
-    target.dueDate !== original.dueDate
-  )
-    throw new Clarification("目标任务有变化，请查看清单后再试。");
+  if (!target || !original) throw new Clarification("目标任务有变化，请查看清单后再试。");
   return target;
 }
 
@@ -163,13 +192,21 @@ function executeTurn(editor: TaskEditor, steps: Action[], context: Context) {
   const text = context.messages.at(-1)!.content;
   const current = editor.list().map((t) => ({ ...t }));
   const clarify = steps.find((s) => s.action === "clarify");
-  if (clarify) throw new Clarification(clarify.question);
+  if (clarify) {
+    const candidates = current
+      .filter((t) => clarify.question.includes(t.title))
+      .sort((a, b) => clarify.question.indexOf(a.title) - clarify.question.indexOf(b.title));
+    if (candidates.length >= 2 && /哪|还是/.test(clarify.question)) {
+      throw candidateQuestion(candidates);
+    }
+    throw new Clarification(clarify.question, candidates);
+  }
   const previousReply = context.messages.at(-2);
   const pending =
     previousReply?.role === "assistant" && /[？?]|请确认|请说明/.test(previousReply.content)
       ? context.messages.at(-3)
       : undefined;
-  const pendingText = pending?.role === "user" ? pending.content : "";
+  const pendingText = context.pending?.content ?? (pending?.role === "user" ? pending.content : "");
   if (steps.some((s) => !text.includes(s.source) && !pendingText.includes(s.source)))
     throw new Clarification("没能将操作和你的原话一一对应，请再说明要处理哪些事项。");
   if (
@@ -183,9 +220,48 @@ function executeTurn(editor: TaskEditor, steps: Action[], context: Context) {
   ) {
     throw new Clarification("这句话里可能还有一项请求。请确认分别要做什么，清单暂未改动。");
   }
+  const selection = text.trim().match(/^(?:第)?([1-9]\d*)(?:个|项|条|张)?[。.!！]?$/u);
+  if (selection && context.pending?.candidates.length) {
+    const chosen = context.pending.candidates[Number(selection[1]) - 1];
+    const targets = steps.filter((s) => s.action === "edit" || s.action === "delete");
+    if (
+      !chosen ||
+      !current.some((t) => t.id === chosen.id && t.title === chosen.title) ||
+      !targets.some((s) => s.ids.length === 1 && s.ids[0] === chosen.id) ||
+      targets.some((s) =>
+        s.ids.some(
+          (id) => id !== chosen.id && context.pending!.candidates.some((c) => c.id === id),
+        ),
+      )
+    )
+      throw new Clarification(
+        "候选或选择有变化，请用完整任务名称确认。",
+        context.pending.candidates,
+      );
+  }
   const holds = steps.filter((s) => s.action === "keep");
   const receipts: string[] = [];
+  const dateChange =
+    /截止(?:日|时间|日期)?(?:改|挪|调|推|定|设|到|为)|改期|延期到|到期日(?:改|调)/u;
+  const request = dateChange.test(text) ? text : pendingText;
+  const edits = steps.filter((s) => s.action === "edit");
+  if (
+    dateChange.test(request) &&
+    /改名|重命名|标题改/u.test(request) &&
+    (!edits.some((s) => "title" in s.changes) ||
+      !edits.some((s) => "dueDate" in s.changes) ||
+      new Set(edits.flatMap((s) => s.ids)).size !== 1)
+  )
+    throw new Clarification("请确认这条任务的新标题和截止日期。");
+  if (dateChange.test(text) && edits.length && !edits.some((s) => "dueDate" in s.changes))
+    throw new Clarification("截止日期也需要修改，请确认具体日期。");
   for (const action of steps) {
+    const anchor =
+      context.pending &&
+      context.pending.content.includes(action.source) &&
+      !text.includes(action.source)
+        ? context.pending.day
+        : context.today;
     switch (action.action) {
       case "keep": {
         const names = current
@@ -198,19 +274,32 @@ function executeTurn(editor: TaskEditor, steps: Action[], context: Context) {
         receipts.push(renderList(editor.list(), action.filter, context.today));
         break;
       case "create": {
-        const dates = explicitDates(action.source, context.today);
+        const dates = explicitDates(action.source, anchor);
         const clearDeadline =
           /截止|到期|提交|上交|交.{0,20}(?:作业|报告|材料|申请|方案)/u.test(action.source) &&
           !/可能|看看|待定|或者|如果|也许|视情况/u.test(action.source);
         const [onlyDate] = dates;
-        const dueDate =
-          dates.size === 1 && clearDeadline
-            ? onlyDate
-            : action.dueDate && dates.has(action.dueDate)
-              ? action.dueDate
-              : undefined;
-        if (action.dueDate && dates.size && !dueDate)
+        // An approximate time of day or weekend belongs in the title unless the user asks for a deadline.
+        const approximatePeriod =
+          !clearDeadline &&
+          !dates.size &&
+          /周末|今晚|明早|上午|下午|傍晚|晚上/.test(action.source) &&
+          !/截止|到期|[年月日号]|天后/.test(action.source);
+        if (
+          (action.dueDate &&
+            !approximatePeriod &&
+            (dates.size !== 1 || onlyDate !== action.dueDate)) ||
+          (clearDeadline &&
+            (dates.size > 1 ||
+              (!dates.size &&
+                /截止|到期|(?:天|周|月)(?:以|之)?后|下月|月底|年底|下个|节前|假期/.test(
+                  action.source,
+                ))))
+        )
           throw new Clarification("你希望哪一天到期？请确认一下日期。");
+        const dueDate = approximatePeriod
+          ? undefined
+          : (action.dueDate ?? (clearDeadline ? onlyDate : undefined));
         const timingText = steps.length === 1 && !pendingText ? text : action.source;
         const period = !/不是|改为|改成|不对|别在|不要在|取消/.test(timingText)
           ? timingText.match(
@@ -227,9 +316,11 @@ function executeTurn(editor: TaskEditor, steps: Action[], context: Context) {
       }
       case "delete":
       case "edit": {
-        const target = resolveTask(action, current, context.tasks, text);
+        const target = resolveTask(action, editor.list(), context.tasks, text);
         if (
-          (action.action === "delete" || action.changes.done === true) &&
+          (action.action === "edit"
+            ? action.changes.done === true
+            : !/删|移除/.test(action.source) || /(?:别|不要|不用|先不)删/.test(action.source)) &&
           holdCompletion.test(text)
         ) {
           const prohibitions = holds.filter((h) => holdCompletion.test(h.source));
@@ -281,11 +372,23 @@ function executeTurn(editor: TaskEditor, steps: Action[], context: Context) {
           break;
         }
         const changes = { ...action.changes };
-        if (changes.dueDate && !explicitDates(action.source, context.today).has(changes.dueDate)) {
-          delete changes.dueDate;
-          if (!Object.keys(changes).length)
-            throw new Clarification("你希望哪一天到期？请确认一下日期。");
-        }
+        const sameTask = steps.every(
+          (s) => s.action === "edit" && s.ids.length === 1 && s.ids[0] === target.id,
+        );
+        const confirmedDate =
+          context.pending &&
+          /日期|截止|哪一天/.test(context.pending.question) &&
+          explicitDates(text, context.today).size === 1;
+        const dateSource =
+          confirmedDate || (sameTask && dateChange.test(text)) ? text : action.source;
+        const dates = explicitDates(dateSource, confirmedDate ? context.today : anchor);
+        if (
+          (changes.dueDate && (dates.size !== 1 || !dates.has(changes.dueDate))) ||
+          (changes.dueDate === null &&
+            dateChange.test(dateSource) &&
+            !/取消|去掉|撤|清除|不限|无截止/.test(dateSource))
+        )
+          throw new Clarification("你希望哪一天到期？请确认一下日期。");
         const updated = editor.update(target.id, changes);
         if (!updated) throw new Clarification("这条任务已不存在。");
         receipts.push(
@@ -309,15 +412,17 @@ export async function prepareTurn(
   decide: Decide,
   at: Date,
   timeZone: string,
+  pending?: PendingRequest,
 ) {
-  const today = new Intl.DateTimeFormat("sv-SE", {
-    timeZone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).format(at);
+  const today = calendarDay(at, timeZone);
   const weekday = new Intl.DateTimeFormat("zh-CN", { timeZone, weekday: "long" }).format(at);
-  const context = { messages, tasks, today, weekday };
+  const context = { messages, tasks, today, weekday, pending };
+  const reference = deletionReference(messages.at(-1)!.content);
+  const candidates = reference ? tasks.filter((t) => t.title.includes(reference)) : [];
+  if (candidates.length > 1)
+    return () => {
+      throw candidateQuestion(candidates);
+    };
   const { steps } = planSchema.parse(await decide(context));
   return (editor: TaskEditor) => executeTurn(editor, steps, context);
 }
