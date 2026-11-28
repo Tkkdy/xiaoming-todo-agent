@@ -100,6 +100,129 @@ const edit = (id: string, reference: string, changes: object) => ({
 });
 const remove = (ids: string[], reference: string) => ({ action: "delete", ids, reference });
 
+for (const [label, interlude] of [
+  ["短句查清单", "看看全部。"],
+  ["长句查清单", "我有点记不清了，先给我看看目前的全部清单。"],
+  ["中途改口", "文件夹改成订档案盒，发票是哪两张？"],
+]) {
+  test("复审收尾 R2：" + label, async (t) => {
+    const s = await scenario(t, ["审核纸质发票", "审核电子发票"]);
+    const initial = await s.list();
+    const original = "记一下订文件夹，另外把发票那条删掉。";
+    const createFolder = { ...create("订文件夹"), source: "记一下订文件夹" };
+    const a = await s.turn(original, [
+      createFolder,
+      {
+        ...remove(
+          initial.map((x) => x.id),
+          "发票",
+        ),
+        source: "把发票那条删掉",
+      },
+    ]);
+    assert.deepEqual(a.tasks, initial);
+    assert.match(a.reply, /纸质/);
+    assert.match(a.reply, /电子/);
+    const change = label === "中途改口";
+    const b = await s.turn(
+      interlude,
+      change ? { action: "clarify", question: "你指纸质还是电子？" } : all,
+    );
+    assert.deepEqual(b.tasks, initial);
+    assert.match(b.reply, /审核纸质发票/);
+    assert.match(b.reply, /审核电子发票/);
+    if (!change) assert.match(b.reply, /待办\s*\n· 审核纸质发票\s*\n· 审核电子发票/u);
+    const entry = change ? { ...create("订档案盒"), source: "文件夹改成订档案盒" } : createFolder;
+    const final = await s.turn("电子那张。", [entry, remove([initial[1].id], "电子")]);
+    assert.equal(final.tasks.length, 2);
+    assert.deepEqual(final.tasks[0], initial[0]);
+    const added = final.tasks[1];
+    assert.equal(added.done, false);
+    assert.ok(!initial.some((t) => t.id === added.id));
+    assert.match(added.title, change ? /档案盒/ : /文件夹/);
+    assert.doesNotMatch(added.title, change ? /文件夹/ : /档案盒/);
+    assert.ok(final.reply.includes(added.title));
+    assert.match(final.reply, /已删除「审核电子发票」/);
+  });
+}
+test("复审收尾 R1：报告改名，申请改期", async (t) => {
+  const s = await scenario(t, ["提交报告", "提交申请"]);
+  const [a, b] = await s.list();
+  s.setDue(a.id, "2026-11-25");
+  s.setDue(b.id, "2026-11-26");
+  const r = await s.turn("把报告改名为提交终稿，另外把申请截止改到明天。", [
+    { ...edit(a.id, "报告", { title: "提交终稿" }), source: "把报告改名为提交终稿" },
+    { ...edit(b.id, "申请", { dueDate: "2026-11-25" }), source: "把申请截止改到明天" },
+  ]);
+  assert.deepEqual(r.tasks, [
+    { ...a, title: "提交终稿", dueDate: "2026-11-25" },
+    { ...b, dueDate: "2026-11-25" },
+  ]);
+  assert.match(r.reply, /提交终稿/);
+  assert.match(r.reply, /提交申请/);
+});
+test("复审收尾 R1：补答日期后只新增一次", async (t) => {
+  const s = await scenario(t);
+  const first = await s.turn("下个月底交报告。", create("交报告"));
+  assert.deepEqual(first.tasks, []);
+  assert.match(first.reply, /日期|哪天|哪一天|几号|到期|具体|确认|月底/);
+  const r = await s.turn("12月31日。", [
+    { ...create("交报告"), source: "下个月底交报告", dueDate: "2026-12-31" },
+  ]);
+  assert.equal(r.tasks.length, 1);
+  assert.match(r.tasks[0].title, /报告/);
+  assert.equal(r.tasks[0].dueDate, "2026-12-31");
+  assert.equal(r.tasks[0].done, false);
+  assert.match(r.reply, /2026-12-31/);
+  const turns = (await (await fetch(s.base + "/api/session")).json()) as { requestId: string }[];
+  const replay = await fetch(s.base + "/api/session/turns", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      requestId: turns[1].requestId,
+      content: "12月31日。",
+      timeZone,
+      baseTurnId: turns[0].requestId,
+    }),
+  });
+  assert.equal(replay.status, 200);
+  assert.equal((await replay.json()).reply, r.reply);
+  const actual = await s.list();
+  assert.deepEqual(actual, r.tasks);
+  t.diagnostic(
+    JSON.stringify({ user: "12月31日。（重放同一请求）", reply: r.reply, tasks: actual }),
+  );
+});
+test("复审收尾 R6：不勾选，明确从清单去掉", async (t) => {
+  const s = await scenario(t, ["买牛奶"]);
+  const [milk] = await s.list();
+  const r = await s.turn("牛奶先别勾，直接从清单去掉吧。", {
+    ...remove([milk.id], "牛奶"),
+    source: "直接从清单去掉吧",
+  });
+  assert.deepEqual(r.tasks, []);
+  assert.match(r.reply, /已删除「买牛奶」/);
+});
+test("错误计划不能颠倒编辑对象或擅自移除保留项", { skip: live }, async (t) => {
+  const s = await scenario(t, ["提交报告", "提交申请"]);
+  const before = await s.list();
+  const wrong = await s.turn("把报告改名为提交终稿，另外把申请截止改到明天。", [
+    { ...edit(before[0].id, "报告", { dueDate: "2026-11-25" }), source: "把报告改名为提交终稿" },
+    { ...edit(before[1].id, "申请", { title: "提交终稿" }), source: "把申请截止改到明天" },
+  ]);
+  assert.deepEqual(wrong.tasks, before);
+  assert.match(wrong.reply, /确认/);
+  for (const [content, source] of [
+    ["牛奶先别勾。", "牛奶先别勾"],
+    ["牛奶先别勾，也别从清单去掉。", "去掉"],
+  ]) {
+    const keep = await scenario(t, ["买牛奶"]);
+    const initial = await keep.list();
+    const r = await keep.turn(content, { ...remove([initial[0].id], "牛奶"), source });
+    assert.deepEqual(r.tasks, initial);
+  }
+});
+
 test("官方六轮：每轮读任务 API，刷新对话并从独立服务进程重读", async (t) => {
   const s = await scenario(t);
   const one = await s.turn("帮我记一下买牛奶", create("买牛奶"));

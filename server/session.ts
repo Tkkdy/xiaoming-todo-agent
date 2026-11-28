@@ -48,7 +48,7 @@ export function createSession(
     const recent = repo.history(24);
     const last = recent.at(-1);
     const stored = repo.getPending();
-    const explicitNew = /^(?:请|帮我)?(?:把.+那条删掉|记一下|分别记|新增|再记|列出|看看全部)/u.test(
+    const explicitNew = /^(?:请|帮我)?(?:把.+那条删掉|记一下|分别记|新增|再记)/u.test(
       input.content,
     );
     const legacyMatches =
@@ -79,10 +79,16 @@ export function createSession(
     const status = taskStatus(messages, snapshot, repo.deletedTitles());
     const cancel = !!pending && /^(?:取消这次|取消本次|算了)[。！!]?$/u.test(input.content);
     let apply: (editor: TaskEditor) => string;
+    let retainPending = !!status;
     try {
       if (status) apply = () => status;
       else if (cancel) apply = () => "已取消刚才的请求，清单保持原样。";
-      else if (pending && /^(?:你说的)?哪(?:两|几)(?:张|条|个|项)[？?。]?$/u.test(input.content)) {
+      else if (
+        pending &&
+        /(?:^|[，,。；;])(?:你说的|[^，,。；;？?]{1,30}?是)?哪(?:两|几)(?:张|条|个|项)[？?。]?$/u.test(
+          input.content,
+        )
+      ) {
         apply = () => {
           throw new Clarification(pending.question, pending.candidates);
         };
@@ -90,7 +96,11 @@ export function createSession(
         apply = () => {
           throw new Clarification("请用完整任务名称确认要处理的对象。");
         };
-      } else apply = await prepareTurn(messages, snapshot, decide, at, timeZone, pending);
+      } else {
+        const prepared = await prepareTurn(messages, snapshot, decide, at, timeZone, pending);
+        apply = prepared.apply;
+        retainPending = prepared.listOnly;
+      }
     } catch (e) {
       if (
         !process.env.DEEPSEEK_API_KEY &&
@@ -120,17 +130,25 @@ export function createSession(
       let nextPending: PendingRequest | undefined;
       try {
         reply = repo.tasks.transact(apply);
+        if (retainPending && pending) {
+          nextPending = pending;
+          reply += "\n" + pending.question;
+        }
       } catch (error) {
         if (!(error instanceof Clarification)) throw error;
         reply = "清单暂未改动。" + error.message;
         nextPending = {
           content: pending?.content ?? input.content,
           day: pending?.day ?? day,
+          amendments:
+            pending && input.content !== pending.content
+              ? [...(pending.amendments ?? []), { content: input.content, day }]
+              : pending?.amendments,
           question: error.message,
           candidates: error.candidates.length ? error.candidates : (pending?.candidates ?? []),
         };
       }
-      repo.setPending(status ? pending : nextPending);
+      repo.setPending(nextPending);
       const turn: Turn = { requestId: input.requestId, content: input.content, timeZone, reply };
       repo.append(turn);
       return turn;

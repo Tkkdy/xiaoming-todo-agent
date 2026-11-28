@@ -44,9 +44,13 @@ const fixture = createServer(async (req, res) => {
         source: "把发票那条删掉",
       },
     ];
-  if (last === messages[2] && context.pending?.content === messages[1])
+  if (
+    last === messages[2] &&
+    context.pending?.content === messages[1] &&
+    context.pending.amendments?.some((a) => a.content.includes("订档案盒"))
+  )
     steps = [
-      { action: "create", title: "订文件夹", source: "订文件夹" },
+      { action: "create", title: "订档案盒", source: "文件夹改成订档案盒" },
       {
         action: "delete",
         reference: "电子",
@@ -210,17 +214,18 @@ try {
   assert.equal((await read("/api/session")).length, 2);
   evidence.push({ user: "过期页面选择 2", reply: "409，已显示最新问题", tasks: first });
   await oldPage.close();
-  assert.deepEqual(await send("你说的哪两张？", 3), first);
+  assert.deepEqual(await send("文件夹改成订档案盒，发票是哪两张？", 3), first);
+  assert.deepEqual(await send("看看全部。", 4), first);
   const before = await read("/api/session");
   assert.match(before.at(-1).reply, /？|\?|哪|确认/);
   await page.reload();
-  await page.waitForFunction(() => document.querySelectorAll(".assistant").length === 3);
+  await page.waitForFunction(() => document.querySelectorAll(".assistant").length === 4);
   await page.close();
   await stop();
   await start();
   page = await browser.newPage();
   await page.goto(base);
-  await page.waitForFunction(() => document.querySelectorAll(".assistant").length === 3);
+  await page.waitForFunction(() => document.querySelectorAll(".assistant").length === 4);
   assert.deepEqual(await read("/api/session"), before);
   let lost;
   await page.route(
@@ -243,23 +248,23 @@ try {
     final.find((t) => t.title.includes("纸质")),
     first.find((t) => t.title.includes("纸质")),
   );
-  assert.ok(final.some((t) => t.title.includes("文件夹") && !t.done));
+  assert.ok(final.some((t) => t.title.includes("档案盒") && !t.done));
   assert.ok(!final.some((t) => t.title.includes("电子")));
   await retry.click();
-  await page.waitForFunction(() => document.querySelectorAll(".assistant").length === 4);
+  await page.waitForFunction(() => document.querySelectorAll(".assistant").length === 5);
   const turns = await read("/api/session");
-  assert.equal(turns.length, 4);
+  assert.equal(turns.length, 5);
   evidence.push({ user: messages[2], reply: turns.at(-1).reply, tasks: final });
   await stop();
   await start();
   await page.reload();
-  await page.waitForFunction(() => document.querySelectorAll(".assistant").length === 4);
+  await page.waitForFunction(() => document.querySelectorAll(".assistant").length === 5);
   const again = await post(lost);
   assert.deepEqual(await again.json(), turns.at(-1));
   assert.deepEqual(await read("/api/tasks"), final);
   assert.deepEqual(await read("/api/session"), turns);
   await page.getByRole("button", { name: "查看清单" }).click();
-  assert.match(await page.getByRole("complementary", { name: "实际清单" }).innerText(), /文件夹/);
+  assert.match(await page.getByRole("complementary", { name: "实际清单" }).innerText(), /档案盒/);
   mkdirSync("dist", { recursive: true });
   writeFileSync(
     "dist/windows-smoke-" + (live ? "live" : "offline") + ".json",
