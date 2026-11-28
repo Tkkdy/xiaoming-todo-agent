@@ -1,68 +1,53 @@
 # 本地开发指南
 
-## 启动
+首次使用请按 [README 的本地启动与验收步骤](README.md) 安装依赖、选择模型并启动服务。下列示例在服务启动后，用第二个 PowerShell 窗口执行。
 
-安装 Node.js 24.12 或更高版本（含 npm）。在终端执行以下命令。
+## 无密钥验证任务 API
 
-```sh
-git clone https://github.com/TokeNow/todo-agent.git
-cd todo-agent
-npm ci
-npm run dev
+下面的示例创建一条测试任务、将它标为完成、读回清单，最后按返回的 ID 删除这条测试任务。它会写入当前开发服务使用的清单。
+
+```powershell
+$base = "http://127.0.0.1:3000"
+$json = "application/json; charset=utf-8"
+$task = Invoke-RestMethod -Method Post -Uri "$base/api/tasks" -ContentType $json -Body '{"title":"接口测试：取样件"}'
+Invoke-RestMethod -Method Patch -Uri "$base/api/tasks/$($task.id)" -ContentType $json -Body '{"done":true}'
+Invoke-RestMethod -Uri "$base/api/tasks"
+Invoke-RestMethod -Method Delete -Uri "$base/api/tasks/$($task.id)"
 ```
 
-浏览器打开 <http://127.0.0.1:3000>。前后端共用这个地址，修改服务端代码后服务会自动重启。修改聊天界面的 TSX 后，在另一个终端运行 `npm run build` 并刷新页面。若 3000 端口已占用，可以用 `PORT=3001 npm run dev` 指定其他端口（macOS / Linux）。
+查看清单时，示例任务应保留创建时的 `id`，且 `done` 为 `true`。字段、参数限制和错误响应见[任务 API 定义](server/openapi.yaml)。
 
-## 接入 DeepSeek
+## 配置模型后验证聊天 API
 
-1. 在项目根目录将 `.env.example` 复制为 `.env`。
-2. 在 `.env` 中填写 [DeepSeek 开放平台](https://platform.deepseek.com/) 的 API Key。可通过 `DEEPSEEK_MODEL` 更换模型。
-3. 重启开发服务。在服务端使用 [server/model.ts](server/model.ts) 导出的 `getModelClient()` 获取客户端，使用 `model` 读取配置的模型名称。只有发起模型请求才会产生调用费用。
+```powershell
+$body = @{
+    messages = @(@{ role = "user"; content = "看看全部" })
+    timeZone = "Asia/Shanghai"
+} | ConvertTo-Json -Depth 4
+Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:3000/api/chat" -ContentType "application/json; charset=utf-8" -Body $body
+```
+
+响应的 `reply` 应描述当前清单。测试多轮指代时，把前面的用户消息和小明的实际回复按顺序放入 `messages`，最后追加本轮用户消息。浏览器会自动传入本地时区，供“今天到期”等查询使用。
 
 ## 代码入口
 
-| 文件                                         | 用途                                       |
-| -------------------------------------------- | ------------------------------------------ |
-| [src/App.tsx](src/App.tsx)                   | 聊天界面，发送当前页面的对话历史并显示回复 |
-| [server/index.ts](server/index.ts)           | 接入智能体与任务存储，启动服务             |
-| [server/agent.ts](server/agent.ts)           | 候选人实现入口，接收消息数组，返回回复文本 |
-| [server/model.ts](server/model.ts)           | 服务端 DeepSeek 客户端与模型配置           |
-| [server/tasks.ts](server/tasks.ts)           | 任务 API 的输入校验和 HTTP 响应            |
-| [server/app.ts](server/app.ts)               | 接收对话历史，调用智能体并挂载任务 API     |
-| [server/task-store.ts](server/task-store.ts) | 读写本地 JSON 任务清单                     |
-| [server/openapi.yaml](server/openapi.yaml)   | 任务请求和响应的完整定义                   |
+| 文件                                         | 职责                                                   |
+| -------------------------------------------- | ------------------------------------------------------ |
+| [src/App.tsx](src/App.tsx)                   | 展示聊天记录，提交本轮对话                             |
+| [server/index.ts](server/index.ts)           | 将聊天与任务 API 接到同一份存储，启动服务              |
+| [server/app.ts](server/app.ts)               | 校验聊天请求，挂载聊天与任务接口                       |
+| [server/agent.ts](server/agent.ts)           | 解析中文请求中的操作，处理指代和澄清，根据执行结果回复 |
+| [server/model.ts](server/model.ts)           | 选择 DeepSeek 或本机模型客户端                         |
+| [server/tasks.ts](server/tasks.ts)           | 处理任务 API 请求和响应                                |
+| [server/task-store.ts](server/task-store.ts) | 将本轮改动一起保存到本地 JSON 清单                     |
 
-## 手动验证接口
-
-启动服务后，在另一个终端发送聊天消息。
+## 开发检查
 
 ```sh
-curl -sS http://127.0.0.1:3000/api/chat \
-  -H 'Content-Type: application/json' \
-  -d '{"messages":[{"role":"user","content":"你好"}]}'
-```
-
-初始响应为 `{"reply":"你好，欢迎使用小明智能体"}`。后续请求可在 `messages` 中按顺序传入之前的用户消息和小明的回复，再追加最新的用户消息。
-
-创建一条任务，然后检查列表。
-
-```sh
-curl -sS http://127.0.0.1:3000/api/tasks \
-  -H 'Content-Type: application/json' \
-  -d '{"title":"买牛奶"}'
-curl -sS http://127.0.0.1:3000/api/tasks
-```
-
-首次创建任务时，服务会在项目根目录创建 `data/tasks.json`。这些任务会保留到下次启动，浏览器中的聊天记录则会在刷新后清空。
-
-## 本地检查
-
-```sh
-npm test
 npm run typecheck
 npm run lint
 npm run fmt:check
 npm run build
 ```
 
-测试使用独立的临时目录。要预览构建产物，先停止开发服务，再运行 `npm start` 并打开同一地址。
+开发服务会监听服务端代码变化。修改前端 TSX 后，运行构建命令再刷新页面。预览构建产物时，先停止开发服务，再运行 `npm start`。如需更换端口，可在 `.env` 中设置 `PORT=3001`，重启后使用终端打印的地址。

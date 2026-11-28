@@ -3,16 +3,27 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { dirname } from "node:path";
 import { z } from "zod";
 
-const storedTask = z.looseObject({ id: z.string(), title: z.string(), done: z.boolean() });
-const taskList = z.array(storedTask);
-type Task = z.infer<typeof storedTask>;
-type TaskChanges = Partial<Pick<Task, "title" | "done">>;
+import { dateSchema } from "./task-schema.ts";
 
-export interface TaskStore {
+const storedTask = z.looseObject({
+  id: z.string(),
+  title: z.string(),
+  done: z.boolean(),
+  dueDate: dateSchema.nullable().optional(),
+});
+const taskList = z.array(storedTask);
+export type Task = z.infer<typeof storedTask>;
+type TaskChanges = Partial<Pick<Task, "title" | "done" | "dueDate">>;
+
+export interface TaskEditor {
   list(): Task[];
-  create(title: string): Task;
+  create(title: string, dueDate?: string): Task;
   update(id: string, changes: TaskChanges): Task | undefined;
   remove(id: string): boolean;
+}
+
+export interface TaskStore extends TaskEditor {
+  transact<T>(work: (draft: TaskEditor) => T): T;
 }
 
 export function createJsonTaskStore(filename: string): TaskStore {
@@ -29,32 +40,41 @@ export function createJsonTaskStore(filename: string): TaskStore {
     renameSync(temporary, filename);
   }
 
+  function transact<T>(work: (draft: TaskEditor) => T): T {
+    const tasks = list();
+    let dirty = false;
+    const result = work({
+      list: () => tasks,
+      create(title, dueDate) {
+        const task = { id: randomUUID(), title, done: false, ...(dueDate ? { dueDate } : {}) };
+        tasks.push(task);
+        dirty = true;
+        return task;
+      },
+      update(id, changes) {
+        const task = tasks.find((t) => t.id === id);
+        if (!task) return undefined;
+        Object.assign(task, changes);
+        dirty = true;
+        return task;
+      },
+      remove(id) {
+        const index = tasks.findIndex((t) => t.id === id);
+        if (index < 0) return false;
+        tasks.splice(index, 1);
+        dirty = true;
+        return true;
+      },
+    });
+    if (dirty) save(tasks);
+    return result;
+  }
+
   return {
     list,
-
-    create(title) {
-      const task = { id: randomUUID(), title, done: false };
-      save([...list(), task]);
-      return task;
-    },
-
-    update(id, changes) {
-      const tasks = list();
-      const task = tasks.find((item) => item.id === id);
-      if (!task) return undefined;
-
-      Object.assign(task, changes);
-      save(tasks);
-      return task;
-    },
-
-    remove(id) {
-      const tasks = list();
-      const remaining = tasks.filter((task) => task.id !== id);
-      if (remaining.length === tasks.length) return false;
-
-      save(remaining);
-      return true;
-    },
+    transact,
+    create: (title, dueDate) => transact((editor) => editor.create(title, dueDate)),
+    update: (id, changes) => transact((editor) => editor.update(id, changes)),
+    remove: (id) => transact((editor) => editor.remove(id)),
   };
 }

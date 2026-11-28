@@ -4,7 +4,7 @@ export async function requestReply(messages: ChatMessage[]): Promise<string> {
   const response = await fetch("/api/chat", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ messages }),
+    body: JSON.stringify({ messages, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone }),
   });
   const body: unknown = await response.json();
   if (typeof body === "object" && body !== null) {

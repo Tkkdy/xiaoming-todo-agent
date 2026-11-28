@@ -30,6 +30,7 @@ paths:
               required: [title]
               properties:
                 title: { $ref: "#/components/schemas/Title" }
+                dueDate: { type: string, format: date }
       responses:
         "201":
           description: 新建的任务
@@ -56,6 +57,7 @@ paths:
               additionalProperties: false
               properties:
                 title: { $ref: "#/components/schemas/Title" }
+                dueDate: { type: [string, "null"], format: date }
                 done: { type: boolean }
       responses:
         "200":
@@ -83,6 +85,7 @@ components:
       type: object
       required: [id, title, done]
       properties:
+        dueDate: { type: [string, "null"], format: date }
         id: { type: string, format: uuid }
         title: { $ref: "#/components/schemas/Title" }
         done: { type: boolean }

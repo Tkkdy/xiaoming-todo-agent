@@ -8,6 +8,18 @@ const messageSchema = z.object({
 export type ChatMessage = z.infer<typeof messageSchema>;
 
 export const chatRequestSchema = z.object({
+  timeZone: z
+    .string()
+    .max(100)
+    .refine((zone) => {
+      try {
+        new Intl.DateTimeFormat("zh-CN", { timeZone: zone });
+        return true;
+      } catch {
+        return false;
+      }
+    })
+    .optional(),
   messages: z
     .array(messageSchema)
     .min(1)
